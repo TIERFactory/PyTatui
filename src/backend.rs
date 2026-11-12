@@ -18,6 +18,9 @@
 //! (`size`, `clear`, cursor control, `flush`, …). Borrow-handle methods
 //! (`writer`, `writer_mut`, `draw`) are Rust-only and intentionally omitted.
 
+// PyO3's `from_py_object` opt-in generates a `clone()` for `#[pyclass]` wrappers;
+// clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
+#![allow(clippy::clone_on_copy)]
 // Python-facing variants mirror upstream enum names (`BackendClearType.All`,
 // …), which are not snake_case.
 #![allow(non_snake_case)]

@@ -26,6 +26,9 @@
 //! <Pc> ; <payload> ESC \`), so this is a drop-in replacement for it and needs
 //! no extra dependency.
 
+// PyO3's `from_py_object` opt-in generates a `clone()` for `#[pyclass]` wrappers;
+// clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
+#![allow(clippy::clone_on_copy)]
 #![allow(non_snake_case)]
 
 use std::fmt;

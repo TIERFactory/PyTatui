@@ -21,6 +21,10 @@
 //! `render_raw` helpers below are intentionally unused — they are the hooks the
 //! frame dispatch calls once the type is added there.
 
+// PyO3's `from_py_object` opt-in generates a `clone()` for `#[pyclass]` wrappers;
+// clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
+#![allow(clippy::clone_on_copy)]
+
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::Rect as RRect;

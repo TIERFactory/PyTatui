@@ -8,6 +8,10 @@
 //! Python class for [`PyEvent`]'s key accessors so the two representations
 //! never diverge.
 
+// PyO3's `from_py_object` opt-in generates a `clone()` for `#[pyclass]` wrappers;
+// clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
+#![allow(clippy::clone_on_copy)]
+
 use std::io;
 use std::time::Duration;
 

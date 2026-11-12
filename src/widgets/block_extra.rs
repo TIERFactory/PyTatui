@@ -16,6 +16,10 @@
 //!
 //! Implementation owner: widgets-block agent.
 
+// PyO3's `from_py_object` opt-in generates a `clone()` for `#[pyclass]` wrappers;
+// clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
+#![allow(clippy::clone_on_copy)]
+
 use std::sync::{Mutex, OnceLock};
 
 use pyo3::exceptions::PyValueError;

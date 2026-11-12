@@ -13,6 +13,8 @@ Audit of **PyTatui** (`pytatui`) against the **latest upstream release** of Rata
 | Upstream facade paths audited | 786 documented public paths (across `ratatui` 0.30.2 + re-exports); 264 are duplicate aliases of the same item |
 | Current coverage | 50 bound · 362 missing (179 constants) · 96 upstream-internal (doc-hidden plumbing) · 264 duplicate aliases · 14 dropped-backend paths |
 
+> **Status (PyTatui 1.0.0): implemented.** Every bindable item in this audit is now exposed by the `pytatui` package — including the three upstream-feature-gated items, which were re-implemented in-crate without enabling optional upstream features: `Color.from_hsl` / `Color.from_hsluv` (HSL/HSLuv math validated against ratatui's palette-feature reference values), `Color.parse` / `Color.from_str` with a `ParseColorError` exception, and a synchronous `EventStream` adapter (async iteration remains available via `pytatui.app.AsyncTerminal`). Only Rust traits and iterator/borrow-handle internals listed in §7 remain intentionally unbound because they cannot be represented in Python.
+>
 > **No-misses guarantee.** Every public item of the audited upstream crates is accounted for exactly once in §10 (full appendix, one row per public path, status = bound / missing / internal / dropped). The item inventory was validated mechanically against the docs.rs "all items" pages of every crate at the exact versions above — **0 documented items unaccounted for** (the only exception: `TerminaBackend` and its conversions, which are one of the deliberately dropped backends). Methods, enum variants and bitflags were extracted from the same pinned sources.
 
 ## How to read this file

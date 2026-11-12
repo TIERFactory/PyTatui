@@ -12,7 +12,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::Rect as RRect;
-use ratatui::widgets::calendar::{CalendarEventStore as REventStore, Monthly as RMonthly};
+use ratatui::widgets::calendar::{
+    CalendarEventStore as REventStore, DateStyler as RDateStyler, Monthly as RMonthly,
+};
 use time::{Date as TDate, Month as TMonth, OffsetDateTime};
 
 use crate::style::Style;
@@ -163,11 +165,31 @@ impl CalendarEventStore {
         self.inner.add(today, style.inner);
     }
 
-    /// Return a new store with today highlighted in the given style.
+    /// Return a new store with today's date styled.
+    ///
+    /// Mirrors upstream `CalendarEventStore::today(style)` (local date, falling
+    /// back to UTC when the local offset is unavailable).
     #[staticmethod]
-    pub fn today_highlighted(style: &Style) -> Self {
+    pub fn today(style: &Style) -> Self {
         Self {
             inner: REventStore::today(style.inner),
+        }
+    }
+
+    /// Return a new store with today highlighted in the given style.
+    ///
+    /// Legacy alias for [`today`](Self::today).
+    #[staticmethod]
+    pub fn today_highlighted(style: &Style) -> Self {
+        Self::today(style)
+    }
+
+    /// Style configured for `date`, or the default style when it has no event.
+    ///
+    /// Convenience wrapper around the upstream `DateStyler` trait.
+    pub fn get_style(&self, date: &CalendarDate) -> Style {
+        Style {
+            inner: RDateStyler::get_style(&self.inner, date.inner),
         }
     }
 
@@ -293,6 +315,16 @@ impl Monthly {
         let mut c = self.clone();
         c.show_weekdays_header = Some(style.clone());
         c
+    }
+
+    /// Width in columns needed to render the calendar (accounts for the block).
+    pub fn width(&self) -> u16 {
+        self.to_ratatui().width()
+    }
+
+    /// Height in lines needed to render the calendar (accounts for the block).
+    pub fn height(&self) -> u16 {
+        self.to_ratatui().height()
     }
 
     fn __repr__(&self) -> String {

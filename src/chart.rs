@@ -45,6 +45,14 @@ impl GraphType {
         }
     }
 
+    #[classattr]
+    #[allow(non_snake_case)]
+    pub fn Area() -> Self {
+        Self {
+            inner: RGraphType::Area,
+        }
+    }
+
     fn __repr__(&self) -> String {
         format!("GraphType({:?})", self.inner)
     }
@@ -53,7 +61,15 @@ impl GraphType {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Marker {
-    inner: RMarker,
+    pub(crate) inner: RMarker,
+}
+
+impl Marker {
+    /// Rust-only accessor used by other modules (e.g. `crate::canvas`).
+    #[allow(dead_code)]
+    pub(crate) fn to_ratatui(&self) -> RMarker {
+        self.inner
+    }
 }
 
 #[pymethods]
@@ -119,6 +135,39 @@ impl Marker {
     pub fn Octant() -> Self {
         Self {
             inner: RMarker::Octant,
+        }
+    }
+
+    /// A marker that paints every point with the given character.
+    ///
+    /// Mirrors the upstream `Marker::Custom(char)` variant:
+    ///
+    /// ```python
+    /// from pytatui import Canvas, Marker
+    /// canvas = Canvas(20, 10).marker(Marker.Custom("+"))
+    /// ```
+    #[staticmethod]
+    #[allow(non_snake_case)]
+    pub fn Custom(c: char) -> Self {
+        Self {
+            inner: RMarker::Custom(c),
+        }
+    }
+
+    /// Alias for `Marker.Custom(c)` following the snake_case constructor style.
+    #[staticmethod]
+    pub fn custom(c: char) -> Self {
+        Self {
+            inner: RMarker::Custom(c),
+        }
+    }
+
+    /// The custom character, or `None` for the predefined markers.
+    #[getter]
+    pub fn custom_char(&self) -> Option<char> {
+        match self.inner {
+            RMarker::Custom(c) => Some(c),
+            _ => None,
         }
     }
 
@@ -288,6 +337,7 @@ pub struct Dataset {
     marker: Marker,
     graph_type: GraphType,
     style: Option<Style>,
+    fill_to_y: f64,
 }
 
 impl Dataset {
@@ -295,7 +345,8 @@ impl Dataset {
         let mut dataset = RDataset::default()
             .data(self.data.as_slice())
             .marker(self.marker.inner)
-            .graph_type(self.graph_type.inner);
+            .graph_type(self.graph_type.inner)
+            .fill_to_y(self.fill_to_y);
         if let Some(ref name) = self.name {
             dataset = dataset.name(name.clone());
         }
@@ -316,6 +367,7 @@ impl Dataset {
             marker: Marker::Dot(),
             graph_type: GraphType::Scatter(),
             style: None,
+            fill_to_y: 0.0,
         }
     }
 
@@ -346,6 +398,13 @@ impl Dataset {
     pub fn style(&self, style: &Style) -> Self {
         let mut next = self.clone();
         next.style = Some(style.clone());
+        next
+    }
+
+    /// Y coordinate the area is filled to when `graph_type` is `GraphType.Area`.
+    pub fn fill_to_y(&self, fill_to_y: f64) -> Self {
+        let mut next = self.clone();
+        next.fill_to_y = fill_to_y;
         next
     }
 

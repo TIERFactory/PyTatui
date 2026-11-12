@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pytatui"
-version = "0.3.0"
+version = "1.0.0"
 description = "Python bindings for Ratatui"
 authors = [{ name = "PyTatui contributors" }]
 license = { text = "MIT" }

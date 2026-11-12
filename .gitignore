@@ -1,8 +1,11 @@
 /target/
 /dist/
+/vendor/
+/.audit-tmp/
 __pycache__/
 *.py[cod]
 *.so
+*.pyd
 *.rs.bk
 .idea/
 .vscode/
@@ -14,3 +17,5 @@ __pycache__/
 venv/
 *~
 *.swp
+.pytest_cache/
+pytest-cache-files-*/

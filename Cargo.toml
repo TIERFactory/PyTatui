@@ -1,6 +1,6 @@
 [package]
 name = "pytatui"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Python bindings for Ratatui"
@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.28", features = ["abi3-py310"] }
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "widget-calendar"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "widget-calendar", "underline-color"] }
 crossterm = "0.29"
 time = "0.3"
 

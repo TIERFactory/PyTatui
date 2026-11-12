@@ -4,10 +4,12 @@ use pyo3::prelude::*;
 
 mod barchart;
 mod block;
+mod block_extra;
 mod clear;
 mod gauge;
 mod list;
 mod mascot;
+mod misc;
 mod paragraph;
 mod scrollbar;
 mod sparkline;
@@ -38,5 +40,7 @@ pub fn register_widgets(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()>
     scrollbar::register_scrollbar(py, m)?;
     tabs::register_tabs(py, m)?;
     mascot::register_mascot(py, m)?;
+    block_extra::register_block_extra(py, m)?;
+    misc::register_misc(py, m)?;
     Ok(())
 }

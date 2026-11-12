@@ -137,12 +137,16 @@ pub struct LineGauge {
     ratio: f64,
     style: Option<Style>,
     gauge_style: Option<Style>,
+    filled_style: Option<Style>,
+    unfilled_style: Option<Style>,
+    filled_symbol: Option<String>,
+    unfilled_symbol: Option<String>,
     label: Option<String>,
     line_set: String,
 }
 
 impl LineGauge {
-    pub(crate) fn to_ratatui(&self) -> RLineGauge<'static> {
+    pub(crate) fn to_ratatui(&self) -> RLineGauge<'_> {
         let ls = match self.line_set.as_str() {
             "double" => line::DOUBLE,
             "thick" => line::THICK,
@@ -159,8 +163,22 @@ impl LineGauge {
         if let Some(ref s) = self.style {
             g = g.style(s.inner);
         }
+        // Legacy `gauge_style` maps onto the filled part (upstream deprecated
+        // `LineGauge::gauge_style` did the same via filled/unfilled colors).
         if let Some(ref s) = self.gauge_style {
             g = g.filled_style(s.inner);
+        }
+        if let Some(ref s) = self.filled_style {
+            g = g.filled_style(s.inner);
+        }
+        if let Some(ref s) = self.unfilled_style {
+            g = g.unfilled_style(s.inner);
+        }
+        if let Some(ref sym) = self.filled_symbol {
+            g = g.filled_symbol(sym);
+        }
+        if let Some(ref sym) = self.unfilled_symbol {
+            g = g.unfilled_symbol(sym);
         }
         if let Some(ref l) = self.label {
             g = g.label(ratatui::text::Span::raw(l.clone()));
@@ -185,6 +203,10 @@ impl LineGauge {
             ratio: 0.0,
             style: None,
             gauge_style: None,
+            filled_style: None,
+            unfilled_style: None,
+            filled_symbol: None,
+            unfilled_symbol: None,
             label: None,
             line_set: "normal".into(),
         }
@@ -221,6 +243,30 @@ impl LineGauge {
     pub fn line_set(&self, name: &str) -> LineGauge {
         let mut g = self.clone();
         g.line_set = name.to_string();
+        g
+    }
+    /// Symbol used for the filled part of the gauge.
+    pub fn filled_symbol(&self, symbol: &str) -> LineGauge {
+        let mut g = self.clone();
+        g.filled_symbol = Some(symbol.to_string());
+        g
+    }
+    /// Symbol used for the unfilled part of the gauge.
+    pub fn unfilled_symbol(&self, symbol: &str) -> LineGauge {
+        let mut g = self.clone();
+        g.unfilled_symbol = Some(symbol.to_string());
+        g
+    }
+    /// Style of the filled part of the gauge.
+    pub fn filled_style(&self, style: &Style) -> LineGauge {
+        let mut g = self.clone();
+        g.filled_style = Some(style.clone());
+        g
+    }
+    /// Style of the unfilled part of the gauge.
+    pub fn unfilled_style(&self, style: &Style) -> LineGauge {
+        let mut g = self.clone();
+        g.unfilled_style = Some(style.clone());
         g
     }
 

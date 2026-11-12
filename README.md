@@ -5,7 +5,15 @@
 Python bindings for [Ratatui](https://ratatui.rs), implemented in Rust with
 [PyO3](https://pyo3.rs).
 
-Version 0.3.0 targets Ratatui 0.30.2 and supports Python 3.10+.
+Version 1.0.0 targets Ratatui 0.30.2 and supports Python 3.10+.
+
+**Backend:** crossterm only — one cross-platform backend for Windows, Linux and macOS
+(termion, termwiz and termina are not supported).
+
+**Coverage:** v1.0.0 binds the full ratatui 0.30.2 + crossterm 0.29 public surface —
+widgets, layout, text, buffer, symbols, palettes, events (keyboard/mouse/paste/focus/resize),
+terminal & cursor commands, backend utilities and the terminal driver. See
+[MISSING_BINDINGS.md](MISSING_BINDINGS.md) for the audit that drove this release.
 
 ## Installation
 

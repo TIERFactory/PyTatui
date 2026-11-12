@@ -51,6 +51,13 @@ create_exception!(
     "Raised when an invalid style value is provided."
 );
 
+create_exception!(
+    pytatui,
+    ParseColorError,
+    PytatuiError,
+    "Raised when a string cannot be parsed as a color."
+);
+
 /// Register all exceptions onto the top-level module.
 pub fn register_errors(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PytatuiError", py.get_type::<PytatuiError>())?;
@@ -59,6 +66,7 @@ pub fn register_errors(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
     m.add("RenderError", py.get_type::<RenderError>())?;
     m.add("AsyncError", py.get_type::<AsyncError>())?;
     m.add("StyleError", py.get_type::<StyleError>())?;
+    m.add("ParseColorError", py.get_type::<ParseColorError>())?;
     Ok(())
 }
 

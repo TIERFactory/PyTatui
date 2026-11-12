@@ -80,6 +80,12 @@ impl Tabs {
         t.selected = index;
         t
     }
+    /// Replace the tab titles.
+    pub fn titles(&self, titles: Vec<String>) -> Tabs {
+        let mut t = self.clone();
+        t.titles = titles;
+        t
+    }
     pub fn block(&self, block: &Block) -> Tabs {
         let mut t = self.clone();
         t.block = Some(block.clone());
@@ -103,6 +109,18 @@ impl Tabs {
     pub fn padding(&self, left: &str, right: &str) -> Tabs {
         let mut t = self.clone();
         t.padding_left = left.to_string();
+        t.padding_right = right.to_string();
+        t
+    }
+    /// Set the padding drawn on the left of each tab.
+    pub fn padding_left(&self, left: &str) -> Tabs {
+        let mut t = self.clone();
+        t.padding_left = left.to_string();
+        t
+    }
+    /// Set the padding drawn on the right of each tab.
+    pub fn padding_right(&self, right: &str) -> Tabs {
+        let mut t = self.clone();
         t.padding_right = right.to_string();
         t
     }

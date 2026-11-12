@@ -722,7 +722,7 @@ class TestVersion:
     def test_versions(self) -> None:
         import pytatui
 
-        assert pytatui.__version__ == "0.3.0"
+        assert pytatui.__version__ == "1.0.0"
         assert pytatui.__ratatui_version__ == "0.30.2"
 
     def test_all_exports_importable(self) -> None:
@@ -767,7 +767,6 @@ class TestVersion:
             "PieStyle",
             "Checkbox",
             "Button",
-            "CrosstermBackend",
         ]
         for name in removed:
             assert not hasattr(pytatui, name), f"Should be removed: {name}"

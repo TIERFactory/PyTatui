@@ -19,6 +19,7 @@ use ratatui::widgets::{Bar as RBar, BarChart as RBarChart, BarGroup as RBarGroup
 
 use crate::layout::Direction;
 use crate::style::Style;
+use crate::symbols::BarSet;
 use crate::widgets::block::Block;
 
 // ─── Bar ─────────────────────────────────────────────────────────────────────
@@ -76,6 +77,30 @@ impl Bar {
         }
     }
 
+    /// Create a bar with a label (upstream `Bar::with_label`).
+    #[staticmethod]
+    pub fn with_label(label: &str, value: u64) -> Self {
+        Self {
+            label: Some(label.to_string()),
+            value,
+            style: None,
+            value_style: None,
+            text_value: None,
+        }
+    }
+
+    /// Set the value displayed inside the bar.
+    pub fn value(&self, value: u64) -> Bar {
+        let mut b = self.clone();
+        b.value = value;
+        b
+    }
+    /// Set the label drawn under (or inside) the bar.
+    pub fn label(&self, label: &str) -> Bar {
+        let mut b = self.clone();
+        b.label = Some(label.to_string());
+        b
+    }
     pub fn style(&self, style: &Style) -> Bar {
         let mut b = self.clone();
         b.style = Some(style.clone());
@@ -133,6 +158,35 @@ impl BarGroup {
             bars: bars.iter().map(|b| (**b).clone()).collect(),
         }
     }
+
+    /// Create a labelled group (upstream `BarGroup::with_label`).
+    #[staticmethod]
+    pub fn with_label(label: &str, bars: Vec<PyRef<Bar>>) -> Self {
+        Self {
+            label: Some(label.to_string()),
+            bars: bars.iter().map(|b| (**b).clone()).collect(),
+        }
+    }
+
+    /// Set the group label.
+    pub fn label(&self, label: &str) -> BarGroup {
+        let mut g = self.clone();
+        g.label = Some(label.to_string());
+        g
+    }
+
+    /// Replace the bars of the group.
+    pub fn bars(&self, bars: Vec<PyRef<Bar>>) -> BarGroup {
+        let mut g = self.clone();
+        g.bars = bars.iter().map(|b| (**b).clone()).collect();
+        g
+    }
+
+    /// Highest bar value in this group (`None` for an empty group).
+    pub fn max(&self) -> Option<u64> {
+        self.bars.iter().map(|b| b.value).max()
+    }
+
     fn __repr__(&self) -> String {
         format!("BarGroup(bars={})", self.bars.len())
     }
@@ -158,6 +212,7 @@ pub struct BarChart {
     bar_width: u16,
     bar_gap: u16,
     group_gap: u16,
+    bar_set: Option<BarSet>,
     max: Option<u64>,
     style: Option<Style>,
     bar_style: Option<Style>,
@@ -167,7 +222,7 @@ pub struct BarChart {
 }
 
 impl BarChart {
-    pub(crate) fn to_ratatui(&self) -> RBarChart<'static> {
+    pub(crate) fn to_ratatui(&self) -> RBarChart<'_> {
         let dir = match self.direction {
             Direction::Vertical => RDirection::Vertical,
             _ => RDirection::Horizontal,
@@ -185,6 +240,9 @@ impl BarChart {
 
         if let Some(m) = self.max {
             chart = chart.max(m);
+        }
+        if let Some(ref set) = self.bar_set {
+            chart = chart.bar_set(set.to_ratatui());
         }
         if let Some(ref b) = self.block {
             chart = chart.block(b.to_ratatui());
@@ -206,6 +264,19 @@ impl BarChart {
 }
 
 impl BarChart {
+    /// Build a one-group chart; empty bar lists produce an empty chart.
+    pub(crate) fn single_group(bars: Vec<PyRef<Bar>>, direction: Direction) -> Self {
+        let mut c = Self::new();
+        c.direction = direction;
+        if !bars.is_empty() {
+            c.data.push(BarGroup {
+                label: None,
+                bars: bars.iter().map(|b| (**b).clone()).collect(),
+            });
+        }
+        c
+    }
+
     pub(crate) fn render_raw(&self, frame: &mut RFrame<'_>, area: RRect) -> PyResult<()> {
         frame.render_widget(self.to_ratatui(), area);
         Ok(())
@@ -222,6 +293,7 @@ impl BarChart {
             bar_width: 3,
             bar_gap: 1,
             group_gap: 3,
+            bar_set: None,
             max: None,
             style: None,
             bar_style: None,
@@ -231,9 +303,46 @@ impl BarChart {
         }
     }
 
+    /// One group of bars rendered vertically (upstream `BarChart::vertical`).
+    #[staticmethod]
+    pub fn vertical(bars: Vec<PyRef<Bar>>) -> Self {
+        Self::single_group(bars, Direction::Vertical)
+    }
+
+    /// One group of bars rendered horizontally (upstream `BarChart::horizontal`).
+    #[staticmethod]
+    pub fn horizontal(bars: Vec<PyRef<Bar>>) -> Self {
+        Self::single_group(bars, Direction::Horizontal)
+    }
+
+    /// A chart made of pre-built `BarGroup`s (upstream `BarChart::grouped`).
+    #[staticmethod]
+    pub fn grouped(groups: Vec<PyRef<BarGroup>>) -> Self {
+        let mut c = Self::new();
+        c.data = groups
+            .iter()
+            .map(|g| (**g).clone())
+            .filter(|g| !g.bars.is_empty())
+            .collect();
+        c
+    }
+
     pub fn data(&self, group: &BarGroup) -> BarChart {
         let mut c = self.clone();
-        c.data.push(group.clone());
+        if !group.bars.is_empty() {
+            c.data.push(group.clone());
+        }
+        c
+    }
+    pub fn direction(&self, direction: &Direction) -> BarChart {
+        let mut c = self.clone();
+        c.direction = direction.clone();
+        c
+    }
+    /// Set of bar symbols used to draw the bars (e.g. `BAR_THREE_LEVELS`).
+    pub fn bar_set(&self, bar_set: &BarSet) -> BarChart {
+        let mut c = self.clone();
+        c.bar_set = Some(bar_set.clone());
         c
     }
     pub fn block(&self, block: &Block) -> BarChart {

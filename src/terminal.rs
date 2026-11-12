@@ -2,85 +2,440 @@
 //!
 //! `Terminal` owns the crossterm backend and drives the render loop.
 //! Each `draw` call hands the callback a short-lived `Frame`.
+//!
+//! This module also binds the ratatui bootstrap helpers (`init`, `restore`,
+//! `run`, …) and the supporting `TerminalOptions` / `Viewport` /
+//! `CompletedFrame` types.
+
+// Python-facing constructors deliberately mirror upstream variant names
+// (`Viewport.Inline`, `Viewport.Fixed`, …), which are not snake_case.
+#![allow(non_snake_case)]
+
+use std::io::{self, Stdout};
+use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use std::io::{self, Stdout};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, Event, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind as CtKeyEventKind,
+        KeyEventState as CtKeyEventState, KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
-    Frame as RFrame, Terminal as RTerminal, TerminalOptions, Viewport, backend::CrosstermBackend,
+    CompletedFrame as RCompletedFrame, Frame as RFrame, Terminal as RTerminal,
+    TerminalOptions as RTerminalOptions, Viewport as RViewport,
+    backend::CrosstermBackend,
+    buffer::Buffer as RBuffer,
+    layout::{Position as RPosition, Rect as RRect},
 };
 
+use crate::buffer::Buffer;
 use crate::calendar::Monthly;
 use crate::canvas::{Canvas, Map};
 use crate::chart::Chart;
+use crate::crossterm::event::{
+    KeyCode as PyKeyCode, KeyEventKind as PyKeyEventKind, KeyEventState as PyKeyEventState,
+    KeyModifiers as PyKeyModifiers, PyEvent,
+};
 use crate::errors::{io_err_to_py, render_err_to_py};
-use crate::layout::Rect;
+use crate::layout::{Position, Rect, Size};
 use crate::prompts::{PasswordPrompt, TextPrompt, TextState};
 use crate::widgets::{
     BarChart, Block, Clear, Gauge, LineGauge, List, ListState, Paragraph, RatatuiMascot, Scrollbar,
     ScrollbarState, Sparkline, Table, TableState, Tabs,
 };
 
-/// A keyboard event from `Terminal.poll_event`.
+// ─── Key events ───────────────────────────────────────────────────────────────
+
+/// A keyboard event from `Terminal.poll_event` or an `Event`'s key accessors.
 ///
 /// `code` is the key name: a printable character (`"a"`, `"Z"`, `"5"`),
 /// or one of `Enter`, `Esc`, `Backspace`, `Delete`, `Tab`, `BackTab`,
 /// `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`,
 /// `Insert`, `F1`–`F12`, `Null`, `Unknown`. The `ctrl`/`alt`/`shift`
 /// flags report held modifiers.
+///
+/// `kind` is `"press"`, `"repeat"` or `"release"` and `state` carries the
+/// kitty keyboard-protocol state flags.
+///
+/// ```python
+/// from pytatui import KeyCode, KeyEvent, KeyEventKind, KeyModifiers
+///
+/// ev = KeyEvent.new_with_kind(KeyCode.char("q"), KeyModifiers.control(), KeyEventKind.Press)
+/// ev.is_press()   # True
+/// ev.kind         # "press"
+/// ```
 #[pyclass(module = "pytatui", name = "KeyEvent", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyKeyEvent {
     /// Key code as a string (e.g. `"a"`, `"Enter"`, `"Esc"`, `"Up"`, `"F1"`).
     #[pyo3(get)]
     pub code: String,
+    /// Whether Ctrl was held.
     #[pyo3(get)]
     pub ctrl: bool,
+    /// Whether Alt (Option on macOS) was held.
     #[pyo3(get)]
     pub alt: bool,
+    /// Whether Shift was held.
     #[pyo3(get)]
     pub shift: bool,
+    /// The event kind as `"press"`, `"repeat"` or `"release"`.
+    #[pyo3(get)]
+    pub kind: String,
+    /// Extra kitty keyboard-protocol state (see the `state` property).
+    pub(crate) state: CtKeyEventState,
 }
 
-pub(crate) fn key_code_str(kc: &KeyCode) -> String {
+/// Stable snake_case name for a crossterm key-event kind.
+fn key_kind_str(kind: CtKeyEventKind) -> String {
+    match kind {
+        CtKeyEventKind::Press => "press",
+        CtKeyEventKind::Repeat => "repeat",
+        CtKeyEventKind::Release => "release",
+    }
+    .to_string()
+}
+
+/// Convert a Python `KeyEventKind` enum value into crossterm's kind.
+fn key_kind_to_crossterm(kind: &PyKeyEventKind) -> CtKeyEventKind {
+    match kind {
+        PyKeyEventKind::Press => CtKeyEventKind::Press,
+        PyKeyEventKind::Repeat => CtKeyEventKind::Repeat,
+        PyKeyEventKind::Release => CtKeyEventKind::Release,
+    }
+}
+
+pub(crate) fn key_code_str(kc: &CtKeyCode) -> String {
     match kc {
-        KeyCode::Char(c) => c.to_string(),
-        KeyCode::Enter => "Enter".into(),
-        KeyCode::Esc => "Esc".into(),
-        KeyCode::Backspace => "Backspace".into(),
-        KeyCode::Delete => "Delete".into(),
-        KeyCode::Tab => "Tab".into(),
-        KeyCode::BackTab => "BackTab".into(),
-        KeyCode::Up => "Up".into(),
-        KeyCode::Down => "Down".into(),
-        KeyCode::Left => "Left".into(),
-        KeyCode::Right => "Right".into(),
-        KeyCode::Home => "Home".into(),
-        KeyCode::End => "End".into(),
-        KeyCode::PageUp => "PageUp".into(),
-        KeyCode::PageDown => "PageDown".into(),
-        KeyCode::Insert => "Insert".into(),
-        KeyCode::F(n) => format!("F{n}"),
-        KeyCode::Null => "Null".into(),
+        CtKeyCode::Char(c) => c.to_string(),
+        CtKeyCode::Enter => "Enter".into(),
+        CtKeyCode::Esc => "Esc".into(),
+        CtKeyCode::Backspace => "Backspace".into(),
+        CtKeyCode::Delete => "Delete".into(),
+        CtKeyCode::Tab => "Tab".into(),
+        CtKeyCode::BackTab => "BackTab".into(),
+        CtKeyCode::Up => "Up".into(),
+        CtKeyCode::Down => "Down".into(),
+        CtKeyCode::Left => "Left".into(),
+        CtKeyCode::Right => "Right".into(),
+        CtKeyCode::Home => "Home".into(),
+        CtKeyCode::End => "End".into(),
+        CtKeyCode::PageUp => "PageUp".into(),
+        CtKeyCode::PageDown => "PageDown".into(),
+        CtKeyCode::Insert => "Insert".into(),
+        CtKeyCode::F(n) => format!("F{n}"),
+        CtKeyCode::Null => "Null".into(),
         _ => "Unknown".into(),
+    }
+}
+
+impl PyKeyEvent {
+    /// Build a Python key event from a crossterm key event.
+    pub(crate) fn from_crossterm(key: CtKeyEvent) -> Self {
+        Self {
+            code: key_code_str(&key.code),
+            ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+            alt: key.modifiers.contains(KeyModifiers::ALT),
+            shift: key.modifiers.contains(KeyModifiers::SHIFT),
+            kind: key_kind_str(key.kind),
+            state: key.state,
+        }
     }
 }
 
 #[pymethods]
 impl PyKeyEvent {
+    /// Create a key-press event from a `KeyCode` and optional modifiers.
+    ///
+    /// Mirrors upstream `KeyEvent::new`, which always produces a press event.
+    #[new]
+    #[pyo3(signature = (code, modifiers=None))]
+    pub fn new(code: &PyKeyCode, modifiers: Option<&PyKeyModifiers>) -> Self {
+        let modifiers = modifiers.map_or(KeyModifiers::NONE, |m| m.inner);
+        Self::from_crossterm(CtKeyEvent::new(code.inner, modifiers))
+    }
+
+    /// Create a key event with an explicit kind (press/repeat/release).
+    ///
+    /// Mirrors upstream `KeyEvent::new_with_kind`.
+    #[staticmethod]
+    pub fn new_with_kind(
+        code: &PyKeyCode,
+        modifiers: &PyKeyModifiers,
+        kind: &PyKeyEventKind,
+    ) -> Self {
+        Self::from_crossterm(CtKeyEvent::new_with_kind(
+            code.inner,
+            modifiers.inner,
+            key_kind_to_crossterm(kind),
+        ))
+    }
+
+    /// Create a key event with an explicit kind and kitty-protocol state.
+    ///
+    /// Mirrors upstream `KeyEvent::new_with_kind_and_state`.
+    #[staticmethod]
+    pub fn new_with_kind_and_state(
+        code: &PyKeyCode,
+        modifiers: &PyKeyModifiers,
+        kind: &PyKeyEventKind,
+        state: &PyKeyEventState,
+    ) -> Self {
+        Self::from_crossterm(CtKeyEvent::new_with_kind_and_state(
+            code.inner,
+            modifiers.inner,
+            key_kind_to_crossterm(kind),
+            state.inner,
+        ))
+    }
+
+    /// `True` for a key-press event.
+    pub fn is_press(&self) -> bool {
+        self.kind == "press"
+    }
+
+    /// `True` for a key-release event.
+    pub fn is_release(&self) -> bool {
+        self.kind == "release"
+    }
+
+    /// `True` for a key-repeat event.
+    pub fn is_repeat(&self) -> bool {
+        self.kind == "repeat"
+    }
+
+    /// Extra kitty keyboard-protocol state flags.
+    #[getter]
+    pub fn state(&self) -> PyKeyEventState {
+        PyKeyEventState { inner: self.state }
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "KeyEvent(code={:?}, ctrl={}, alt={}, shift={})",
-            self.code, self.ctrl, self.alt, self.shift
+            "KeyEvent(code={:?}, ctrl={}, alt={}, shift={}, kind={:?})",
+            self.code, self.ctrl, self.alt, self.shift, self.kind
         )
     }
 }
+
+// ─── Viewport ─────────────────────────────────────────────────────────────────
+
+/// The area of the terminal that ratatui draws into.
+///
+/// - `Viewport.Fullscreen`: own the whole terminal (the default).
+/// - `Viewport.Inline(height)`: draw a block of `height` lines inline.
+/// - `Viewport.Fixed(area)`: draw into one fixed region of the terminal.
+///
+/// ```python
+/// from pytatui import Rect, Viewport
+///
+/// Viewport.Fullscreen
+/// Viewport.Inline(5)
+/// Viewport.Fixed(Rect(10, 5, 20, 4))
+/// ```
+#[pyclass(module = "pytatui", from_py_object)]
+#[derive(Clone, Debug)]
+pub struct Viewport {
+    pub(crate) inner: RViewport,
+}
+
+impl Viewport {
+    pub(crate) fn from_inner(inner: RViewport) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl Viewport {
+    /// The fullscreen viewport (the default): ratatui owns the terminal.
+    #[classattr]
+    pub fn Fullscreen() -> Self {
+        Self::from_inner(RViewport::Fullscreen)
+    }
+
+    /// An inline viewport `height` lines tall.
+    ///
+    /// Inline viewports span the full terminal width and are anchored to the
+    /// cursor row when the terminal is created.
+    #[staticmethod]
+    pub fn Inline(height: u16) -> Self {
+        Self::from_inner(RViewport::Inline(height))
+    }
+
+    /// A fixed viewport covering `area` in terminal coordinates.
+    ///
+    /// Fixed viewports are not resized automatically; call
+    /// `Terminal.resize(area)` when the region changes.
+    #[staticmethod]
+    pub fn Fixed(area: &Rect) -> Self {
+        Self::from_inner(RViewport::Fixed(area.inner))
+    }
+
+    /// The fullscreen viewport (snake_case alias of `Viewport.Fullscreen`).
+    #[staticmethod]
+    pub fn fullscreen() -> Self {
+        Self::from_inner(RViewport::Fullscreen)
+    }
+
+    /// An inline viewport (snake_case alias of `Viewport.Inline`).
+    #[staticmethod]
+    pub fn inline(height: u16) -> Self {
+        Self::from_inner(RViewport::Inline(height))
+    }
+
+    /// A fixed viewport (snake_case alias of `Viewport.Fixed`).
+    #[staticmethod]
+    pub fn fixed(area: &Rect) -> Self {
+        Self::from_inner(RViewport::Fixed(area.inner))
+    }
+
+    /// Stable snake_case variant name (`"fullscreen"`, `"inline"` or `"fixed"`).
+    #[getter]
+    pub fn name(&self) -> &'static str {
+        match self.inner {
+            RViewport::Fullscreen => "fullscreen",
+            RViewport::Inline(_) => "inline",
+            RViewport::Fixed(_) => "fixed",
+        }
+    }
+
+    /// The inline height, or `None` for fullscreen/fixed viewports.
+    #[getter]
+    pub fn height(&self) -> Option<u16> {
+        match self.inner {
+            RViewport::Inline(height) => Some(height),
+            _ => None,
+        }
+    }
+
+    /// The fixed area, or `None` for fullscreen/inline viewports.
+    #[getter]
+    pub fn area(&self) -> Option<Rect> {
+        match self.inner {
+            RViewport::Fixed(area) => Some(Rect { inner: area }),
+            _ => None,
+        }
+    }
+
+    fn __eq__(&self, other: &Viewport) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Viewport({})", self.inner)
+    }
+}
+
+// ─── TerminalOptions ─────────────────────────────────────────────────────────
+
+/// Options for `Terminal.with_options`.
+///
+/// ```python
+/// from pytatui import Terminal, TerminalOptions, Viewport
+///
+/// term = Terminal.with_options(TerminalOptions(Viewport.Inline(5)))
+/// ```
+#[pyclass(module = "pytatui", from_py_object)]
+#[derive(Clone, Debug)]
+pub struct TerminalOptions {
+    pub(crate) inner: RTerminalOptions,
+}
+
+#[pymethods]
+impl TerminalOptions {
+    /// Create options with the given viewport (fullscreen when omitted).
+    #[new]
+    #[pyo3(signature = (viewport=None))]
+    pub fn new(viewport: Option<&Viewport>) -> Self {
+        Self {
+            inner: RTerminalOptions {
+                viewport: viewport
+                    .map(|viewport| viewport.inner.clone())
+                    .unwrap_or_default(),
+            },
+        }
+    }
+
+    /// The configured viewport.
+    #[getter]
+    pub fn viewport(&self) -> Viewport {
+        Viewport::from_inner(self.inner.viewport.clone())
+    }
+
+    /// Return a copy of these options with the viewport replaced.
+    pub fn with_viewport(&self, viewport: &Viewport) -> TerminalOptions {
+        TerminalOptions {
+            inner: RTerminalOptions {
+                viewport: viewport.inner.clone(),
+            },
+        }
+    }
+
+    fn __eq__(&self, other: &TerminalOptions) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __repr__(&self) -> String {
+        format!("TerminalOptions(viewport={})", self.inner.viewport)
+    }
+}
+
+// ─── CompletedFrame ──────────────────────────────────────────────────────────
+
+/// The state of the terminal after the last successful draw.
+///
+/// Returned by `Terminal.try_draw`; valid until the next draw call.
+#[pyclass(module = "pytatui", from_py_object)]
+#[derive(Clone, Debug)]
+pub struct CompletedFrame {
+    pub(crate) area: RRect,
+    pub(crate) buffer: RBuffer,
+    pub(crate) count: usize,
+}
+
+impl CompletedFrame {
+    fn from_ratatui(frame: RCompletedFrame<'_>) -> Self {
+        Self {
+            area: frame.area,
+            buffer: frame.buffer.clone(),
+            count: frame.count,
+        }
+    }
+}
+
+#[pymethods]
+impl CompletedFrame {
+    /// The area of the completed frame.
+    #[getter]
+    pub fn area(&self) -> Rect {
+        Rect { inner: self.area }
+    }
+
+    /// A copy of the buffer that was rendered.
+    #[getter]
+    pub fn buffer(&self) -> Buffer {
+        Buffer {
+            inner: self.buffer.clone(),
+        }
+    }
+
+    /// The frame count after the draw (frames rendered so far).
+    #[getter]
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    fn __repr__(&self) -> String {
+        format!("CompletedFrame(area={:?}, count={})", self.area, self.count)
+    }
+}
+
+// ─── Frame ───────────────────────────────────────────────────────────────────
 
 /// A single render frame, valid only inside the `draw` callback.
 ///
@@ -103,6 +458,17 @@ impl Frame {
     }
 }
 
+/// Build the Python-frame wrapper for a borrowed ratatui frame.
+// The second cast only widens the lifetime; clippy sees the same pointee type.
+#[allow(clippy::unnecessary_cast)]
+fn py_frame(frame: &mut RFrame<'_>) -> Frame {
+    // The pointer is widened to 'static so it fits the holder type; the holder
+    // never outlives the draw/insert callback it was created in.
+    Frame {
+        ptr: frame as *mut RFrame<'_> as *mut RFrame<'static>,
+    }
+}
+
 #[pymethods]
 impl Frame {
     /// The full terminal area available for this frame.
@@ -111,6 +477,20 @@ impl Frame {
         Rect {
             inner: self.get().area(),
         }
+    }
+
+    /// The full terminal area available for this frame.
+    ///
+    /// Upstream deprecated alias of `area`; kept for API parity.
+    pub fn size(&mut self) -> Rect {
+        Rect {
+            inner: self.get().area(),
+        }
+    }
+
+    /// The frame count: how many frames have been rendered before this one.
+    pub fn count(&mut self) -> usize {
+        self.get().count()
     }
 
     /// Render a widget into the given area.
@@ -155,6 +535,66 @@ impl Frame {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|_| "?".to_string())
         )))
+    }
+
+    /// Render any of the supported stateful widgets with its state object.
+    ///
+    /// Supported widget/state pairs mirror the typed helpers: `List` +
+    /// `ListState`, `Table` + `TableState` and `Scrollbar` +
+    /// `ScrollbarState`.
+    pub fn render_stateful_widget(
+        &mut self,
+        widget: &Bound<'_, PyAny>,
+        area: &Rect,
+        state: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let frame = self.get();
+        let a = area.inner;
+
+        if let Ok(w) = widget.extract::<PyRef<'_, List>>() {
+            let mut state = state
+                .extract::<PyRefMut<'_, ListState>>()
+                .map_err(|_| render_err_to_py("List render_stateful_widget expects a ListState"))?;
+            frame.render_stateful_widget(w.to_ratatui(), a, &mut state.inner);
+            return Ok(());
+        }
+        if let Ok(w) = widget.extract::<PyRef<'_, Table>>() {
+            let mut state = state.extract::<PyRefMut<'_, TableState>>().map_err(|_| {
+                render_err_to_py("Table render_stateful_widget expects a TableState")
+            })?;
+            frame.render_stateful_widget(w.to_ratatui(), a, &mut state.inner);
+            return Ok(());
+        }
+        if let Ok(w) = widget.extract::<PyRef<'_, Scrollbar>>() {
+            let mut state = state
+                .extract::<PyRefMut<'_, ScrollbarState>>()
+                .map_err(|_| {
+                    render_err_to_py("Scrollbar render_stateful_widget expects a ScrollbarState")
+                })?;
+            frame.render_stateful_widget(w.to_ratatui(), a, &mut state.inner);
+            return Ok(());
+        }
+
+        Err(render_err_to_py(format!(
+            "Unknown stateful widget type: {}",
+            widget
+                .get_type()
+                .qualname()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| "?".to_string())
+        )))
+    }
+
+    /// After this frame, show the cursor at `position`.
+    pub fn set_cursor_position(&mut self, position: &Position) {
+        self.get().set_cursor_position(position.inner);
+    }
+
+    /// After this frame, show the cursor at `(x, y)`.
+    ///
+    /// Upstream deprecated alias of `set_cursor_position`; kept for parity.
+    pub fn set_cursor(&mut self, x: u16, y: u16) {
+        self.get().set_cursor_position(RPosition { x, y });
     }
 
     /// Render a `List` with mutable selection state.
@@ -213,6 +653,8 @@ impl Frame {
     }
 }
 
+// ─── Terminal ────────────────────────────────────────────────────────────────
+
 type RatTerminal = RTerminal<CrosstermBackend<Stdout>>;
 
 /// The terminal driver.
@@ -221,7 +663,7 @@ type RatTerminal = RTerminal<CrosstermBackend<Stdout>>;
 /// `inline_height` to draw in a block of that many lines inside the normal
 /// buffer instead, leaving scrollback in place.
 ///
-/// `Terminal` must only be used from the thread that created it. Async
+/// `Terminal` must only be used from the thread that created it — async
 /// applications should use `AsyncTerminal` (see `pytatui.app`) instead.
 ///
 /// ```python
@@ -236,25 +678,45 @@ type RatTerminal = RTerminal<CrosstermBackend<Stdout>>;
 pub struct Terminal {
     inner: Option<RatTerminal>,
     entered: bool,
-    inline_height: Option<u16>,
+    viewport: RViewport,
+    use_alt_screen: bool,
     alt_screen: bool,
 }
 
 impl Terminal {
+    /// Build a terminal that has not entered raw mode yet.
+    fn configured(viewport: RViewport, use_alt_screen: bool) -> Self {
+        Self {
+            inner: None,
+            entered: false,
+            viewport,
+            use_alt_screen,
+            alt_screen: false,
+        }
+    }
+
+    /// Enter raw mode, optionally the alternate screen, and create the driver.
     fn start(&mut self) -> PyResult<()> {
         enable_raw_mode().map_err(io_err_to_py)?;
         let backend = CrosstermBackend::new(io::stdout());
-        let terminal = match self.inline_height {
-            Some(height) => {
-                let options = TerminalOptions {
-                    viewport: Viewport::Inline(height),
-                };
-                RTerminal::with_options(backend, options).map_err(io_err_to_py)?
-            }
-            None => {
-                execute!(io::stdout(), EnterAlternateScreen).map_err(io_err_to_py)?;
-                self.alt_screen = true;
-                RTerminal::new(backend).map_err(io_err_to_py)?
+        if self.use_alt_screen {
+            execute!(io::stdout(), EnterAlternateScreen).map_err(io_err_to_py)?;
+            self.alt_screen = true;
+        }
+        let options = RTerminalOptions {
+            viewport: self.viewport.clone(),
+        };
+        let terminal = match RTerminal::with_options(backend, options) {
+            Ok(terminal) => terminal,
+            Err(err) => {
+                // Roll back the terminal modes we just enabled so a failed
+                // start does not strand the user on the alternate screen.
+                if self.alt_screen {
+                    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                    self.alt_screen = false;
+                }
+                let _ = disable_raw_mode();
+                return Err(io_err_to_py(err));
             }
         };
         self.inner = Some(terminal);
@@ -271,19 +733,35 @@ impl Terminal {
 
 #[pymethods]
 impl Terminal {
+    /// Create a terminal driver.
+    ///
+    /// `inline_height=None` (the default) uses the alternate screen and the
+    /// fullscreen viewport; an integer draws an inline viewport of that many
+    /// lines in the normal buffer instead.
     #[new]
     #[pyo3(signature = (inline_height=None))]
     pub fn new(inline_height: Option<u16>) -> Self {
-        Self {
-            inner: None,
-            entered: false,
-            inline_height,
-            alt_screen: false,
+        match inline_height {
+            Some(height) => Self::configured(RViewport::Inline(height), false),
+            None => Self::configured(RViewport::Fullscreen, true),
         }
     }
 
+    /// Create a terminal driver with explicit `TerminalOptions`.
+    ///
+    /// The fullscreen viewport enters the alternate screen (like `Terminal()`);
+    /// inline and fixed viewports draw in the normal buffer.
+    #[staticmethod]
+    pub fn with_options(options: &TerminalOptions) -> Self {
+        let viewport = options.inner.viewport.clone();
+        let use_alt_screen = matches!(&viewport, RViewport::Fullscreen);
+        Self::configured(viewport, use_alt_screen)
+    }
+
     pub fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
-        slf.start()?;
+        if !slf.entered {
+            slf.start()?;
+        }
         Ok(slf)
     }
 
@@ -297,6 +775,7 @@ impl Terminal {
         Ok(false)
     }
 
+    /// Restore the terminal (raw mode off, alternate screen left).
     pub fn restore(&mut self) -> PyResult<()> {
         if self.entered {
             if self.alt_screen {
@@ -304,7 +783,7 @@ impl Terminal {
                 execute!(io::stdout(), LeaveAlternateScreen).map_err(io_err_to_py)?;
                 self.alt_screen = false;
             } else {
-                // An inline viewport draws in the normal buffer: clear the
+                // An inline/fixed viewport draws in the normal buffer: clear the
                 // block it owns so what is printed next starts on a clean line.
                 if let Some(term) = self.inner.as_mut() {
                     term.clear().map_err(io_err_to_py)?;
@@ -317,21 +796,50 @@ impl Terminal {
         Ok(())
     }
 
+    /// Render one frame with a callback that may raise.
+    ///
+    /// The callback receives a `Frame`. Like upstream `Terminal::draw`, the
+    /// render pass is applied when the callback succeeds; if it raises, the
+    /// exception is propagated and ratatui leaves the terminal unchanged.
+    pub fn try_draw(&mut self, draw_fn: &Bound<'_, PyAny>) -> PyResult<CompletedFrame> {
+        let term = self.get()?;
+        let mut py_err: Option<PyErr> = None;
+
+        let completed = term.try_draw(|frame| -> io::Result<()> {
+            let py_frame = py_frame(frame);
+            Python::attach(|py| match Py::new(py, py_frame) {
+                Ok(obj) => match draw_fn.call1((obj,)) {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        py_err = Some(err);
+                        Err(io::Error::other("python draw callback raised"))
+                    }
+                },
+                Err(err) => {
+                    py_err = Some(err);
+                    Err(io::Error::other("failed to create Frame"))
+                }
+            })
+        });
+
+        match completed {
+            Ok(frame) => Ok(CompletedFrame::from_ratatui(frame)),
+            Err(err) => Err(py_err.take().unwrap_or_else(|| io_err_to_py(err))),
+        }
+    }
+
+    /// Render one frame with a callback.
+    ///
+    /// The callback receives a `Frame` and must render the whole UI. Any
+    /// exception it raises is propagated after the frame is flushed.
     pub fn draw(&mut self, draw_fn: &Bound<'_, PyAny>) -> PyResult<()> {
         let term = self.get()?;
         let mut err = None;
 
         term.draw(|frame| {
-            // Widen the borrowed frame to 'static for the holder object.
             // The holder never outlives this closure: it is created and
             // dropped inside a single Python::attach call below.
-            let py_frame = Frame {
-                ptr: unsafe {
-                    std::mem::transmute::<*mut RFrame<'_>, *mut RFrame<'static>>(
-                        frame as *mut RFrame<'_>,
-                    )
-                },
-            };
+            let py_frame = py_frame(frame);
             Python::attach(|py| {
                 if let Ok(obj) = Py::new(py, py_frame)
                     && let Err(e) = draw_fn.call1((obj,))
@@ -345,21 +853,91 @@ impl Terminal {
         if let Some(e) = err { Err(e) } else { Ok(()) }
     }
 
+    /// Insert `height` lines above an inline viewport.
+    ///
+    /// The callback receives a `Buffer` covering the inserted lines; mutate it
+    /// in place. For fullscreen and fixed viewports this is a no-op (matching
+    /// upstream `Terminal::insert_before`).
+    pub fn insert_before(&mut self, height: u16, draw_fn: &Bound<'_, PyAny>) -> PyResult<()> {
+        let term = self.get()?;
+        let mut py_err: Option<PyErr> = None;
+
+        term.insert_before(height, |buffer| {
+            Python::attach(|py| {
+                let py_buffer = match Py::new(
+                    py,
+                    Buffer {
+                        inner: buffer.clone(),
+                    },
+                ) {
+                    Ok(py_buffer) => py_buffer,
+                    Err(err) => {
+                        py_err = Some(err);
+                        return;
+                    }
+                };
+                if let Err(err) = draw_fn.call1((py_buffer.clone_ref(py),)) {
+                    py_err = Some(err);
+                    return;
+                }
+                match py_buffer.try_borrow(py) {
+                    Ok(updated) => *buffer = updated.inner.clone(),
+                    Err(err) => py_err = Some(err.into()),
+                }
+            });
+        })
+        .map_err(io_err_to_py)?;
+
+        if let Some(err) = py_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Poll for a single key-press event.
+    ///
+    /// Waits up to `timeout_ms` milliseconds (0 polls without blocking) and
+    /// returns the `KeyEvent`, or `None` when the timeout expires. Key release
+    /// and repeat events are skipped, keeping the legacy semantics intact.
     #[pyo3(signature = (timeout_ms=0))]
     pub fn poll_event(&self, timeout_ms: u64) -> PyResult<Option<PyKeyEvent>> {
-        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let timeout = Duration::from_millis(timeout_ms);
         if event::poll(timeout).map_err(io_err_to_py)?
             && let Event::Key(key) = event::read().map_err(io_err_to_py)?
-            && key.kind == KeyEventKind::Press
+            && key.kind == CtKeyEventKind::Press
         {
-            return Ok(Some(PyKeyEvent {
-                code: key_code_str(&key.code),
-                ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
-                alt: key.modifiers.contains(KeyModifiers::ALT),
-                shift: key.modifiers.contains(KeyModifiers::SHIFT),
-            }));
+            return Ok(Some(PyKeyEvent::from_crossterm(key)));
         }
         Ok(None)
+    }
+
+    /// Poll for terminal events.
+    ///
+    /// Waits up to `timeout_ms` milliseconds for the first event, then also
+    /// drains every event that is already pending. Returns a list of `Event`
+    /// objects (empty when the timeout expires).
+    #[pyo3(signature = (timeout_ms=0))]
+    pub fn poll_events(&self, timeout_ms: u64) -> PyResult<Vec<PyEvent>> {
+        let mut events = Vec::new();
+        if event::poll(Duration::from_millis(timeout_ms)).map_err(io_err_to_py)? {
+            events.push(PyEvent::from_crossterm(
+                event::read().map_err(io_err_to_py)?,
+            ));
+            while event::poll(Duration::ZERO).map_err(io_err_to_py)? {
+                events.push(PyEvent::from_crossterm(
+                    event::read().map_err(io_err_to_py)?,
+                ));
+            }
+        }
+        Ok(events)
+    }
+
+    /// Block until the next terminal event arrives and return it.
+    pub fn read_event(&self) -> PyResult<PyEvent> {
+        Ok(PyEvent::from_crossterm(
+            event::read().map_err(io_err_to_py)?,
+        ))
     }
 
     /// The current terminal area.
@@ -367,6 +945,26 @@ impl Terminal {
         Ok(Rect {
             inner: self.get()?.size().map_err(io_err_to_py)?.into(),
         })
+    }
+
+    /// The size of the underlying terminal (columns/rows).
+    pub fn size(&mut self) -> PyResult<Size> {
+        let size = self.get()?.size().map_err(io_err_to_py)?;
+        Ok(Size { inner: size })
+    }
+
+    /// Resize ratatui's viewport to `area`.
+    ///
+    /// Mainly useful for fixed viewports, which are not resized automatically.
+    pub fn resize(&mut self, area: &Rect) -> PyResult<()> {
+        self.get()?.resize(area.inner).map_err(io_err_to_py)
+    }
+
+    /// Move the cursor to `position` and show it.
+    pub fn set_cursor_position(&mut self, position: &Position) -> PyResult<()> {
+        self.get()?
+            .set_cursor_position(position.inner)
+            .map_err(io_err_to_py)
     }
 
     pub fn clear(&mut self) -> PyResult<()> {
@@ -386,45 +984,216 @@ impl Terminal {
     }
 }
 
-pub fn register_terminal(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+// ─── Bootstrap helpers ───────────────────────────────────────────────────────
+
+/// Build and start a terminal for the module-level helpers.
+fn started_terminal(viewport: RViewport, use_alt_screen: bool) -> PyResult<Terminal> {
+    let mut terminal = Terminal::configured(viewport, use_alt_screen);
+    terminal.start()?;
+    Ok(terminal)
+}
+
+/// Initialize a terminal with raw mode and the alternate screen.
+///
+/// Equivalent to upstream `ratatui::init`: returns an active `Terminal` using
+/// the fullscreen viewport. Call `restore()` (or use the terminal as a context
+/// manager) when done.
+///
+/// Raises `BackendError` if the terminal cannot be initialized.
+#[pyfunction]
+pub fn init() -> PyResult<Terminal> {
+    started_terminal(RViewport::Fullscreen, true)
+}
+
+/// Initialize a terminal with explicit `TerminalOptions`.
+///
+/// Enables raw mode but, like upstream `ratatui::init_with_options`, does not
+/// enter the alternate screen.
+#[pyfunction]
+pub fn init_with_options(options: &TerminalOptions) -> PyResult<Terminal> {
+    started_terminal(options.inner.viewport.clone(), false)
+}
+
+/// Error-checked variant of `init` (upstream `ratatui::try_init`).
+///
+/// Both variants raise `BackendError` in Python; this one exists for 1:1 ports
+/// of ratatui examples.
+#[pyfunction]
+pub fn try_init() -> PyResult<Terminal> {
+    init()
+}
+
+/// Error-checked variant of `init_with_options` (upstream
+/// `ratatui::try_init_with_options`).
+#[pyfunction]
+pub fn try_init_with_options(options: &TerminalOptions) -> PyResult<Terminal> {
+    init_with_options(options)
+}
+
+fn restore_terminal() -> io::Result<()> {
+    // Disabling raw mode first is important as it has more side effects than
+    // leaving the alternate screen buffer.
+    disable_raw_mode()?;
+    execute!(io::stdout(), LeaveAlternateScreen)?;
+    Ok(())
+}
+
+/// Restore the terminal to its original state.
+///
+/// Disables raw mode and leaves the alternate screen. Failures are reported to
+/// stderr and ignored, matching upstream `ratatui::restore`; use `try_restore`
+/// to handle them.
+#[pyfunction]
+pub fn restore() {
+    if let Err(err) = restore_terminal() {
+        eprintln!("Failed to restore terminal: {err}");
+    }
+}
+
+/// Restore the terminal to its original state, raising on failure.
+///
+/// Upstream `ratatui::try_restore`.
+#[pyfunction]
+pub fn try_restore() -> PyResult<()> {
+    restore_terminal().map_err(io_err_to_py)
+}
+
+/// Initialize a terminal, run `app(terminal)`, then restore the terminal.
+///
+/// Returns whatever `app` returns. The terminal is restored even when `app`
+/// raises, matching upstream `ratatui::run`.
+///
+/// ```python
+/// def app(term):
+///     while True:
+///         term.draw(ui)
+///         if term.poll_event(100):
+///             break
+///
+/// pytatui.run(app)
+/// ```
+#[pyfunction]
+pub fn run(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let terminal = init()?;
+    let py_terminal = Py::new(py, terminal)?;
+    let result = app.call1((py_terminal.clone_ref(py),));
+
+    // Restore on the same object (so `Terminal.__repr__` and any user-held
+    // reference stay consistent); fall back to the global restore when the
+    // object is borrowed elsewhere.
+    match py_terminal.try_borrow_mut(py) {
+        Ok(mut terminal) => {
+            let _ = terminal.restore();
+        }
+        Err(_) => {
+            let _ = restore_terminal();
+        }
+    }
+
+    match result {
+        Ok(value) => Ok(value.unbind()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn register_terminal(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Terminal>()?;
     m.add_class::<Frame>()?;
     m.add_class::<PyKeyEvent>()?;
+    m.add_class::<Viewport>()?;
+    m.add_class::<TerminalOptions>()?;
+    m.add_class::<CompletedFrame>()?;
+    // `DefaultTerminal` is upstream's type alias for
+    // `Terminal<CrosstermBackend<Stdout>>`; expose it as an alias of the
+    // Python `Terminal` class so ported examples can refer to the name.
+    m.add("DefaultTerminal", py.get_type::<Terminal>())?;
+    m.add_function(wrap_pyfunction!(init, m)?)?;
+    m.add_function(wrap_pyfunction!(init_with_options, m)?)?;
+    m.add_function(wrap_pyfunction!(try_init, m)?)?;
+    m.add_function(wrap_pyfunction!(try_init_with_options, m)?)?;
+    m.add_function(wrap_pyfunction!(restore, m)?)?;
+    m.add_function(wrap_pyfunction!(try_restore, m)?)?;
+    m.add_function(wrap_pyfunction!(run, m)?)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyCode;
 
     #[test]
     fn key_codes_have_stable_names() {
         let cases = [
-            (KeyCode::Char('a'), "a"),
-            (KeyCode::Char('Z'), "Z"),
-            (KeyCode::Char('5'), "5"),
-            (KeyCode::Enter, "Enter"),
-            (KeyCode::Esc, "Esc"),
-            (KeyCode::Backspace, "Backspace"),
-            (KeyCode::Delete, "Delete"),
-            (KeyCode::Tab, "Tab"),
-            (KeyCode::BackTab, "BackTab"),
-            (KeyCode::Up, "Up"),
-            (KeyCode::Down, "Down"),
-            (KeyCode::Left, "Left"),
-            (KeyCode::Right, "Right"),
-            (KeyCode::Home, "Home"),
-            (KeyCode::End, "End"),
-            (KeyCode::PageUp, "PageUp"),
-            (KeyCode::PageDown, "PageDown"),
-            (KeyCode::Insert, "Insert"),
-            (KeyCode::F(1), "F1"),
-            (KeyCode::F(12), "F12"),
-            (KeyCode::Null, "Null"),
+            (CtKeyCode::Char('a'), "a"),
+            (CtKeyCode::Char('Z'), "Z"),
+            (CtKeyCode::Char('5'), "5"),
+            (CtKeyCode::Enter, "Enter"),
+            (CtKeyCode::Esc, "Esc"),
+            (CtKeyCode::Backspace, "Backspace"),
+            (CtKeyCode::Delete, "Delete"),
+            (CtKeyCode::Tab, "Tab"),
+            (CtKeyCode::BackTab, "BackTab"),
+            (CtKeyCode::Up, "Up"),
+            (CtKeyCode::Down, "Down"),
+            (CtKeyCode::Left, "Left"),
+            (CtKeyCode::Right, "Right"),
+            (CtKeyCode::Home, "Home"),
+            (CtKeyCode::End, "End"),
+            (CtKeyCode::PageUp, "PageUp"),
+            (CtKeyCode::PageDown, "PageDown"),
+            (CtKeyCode::Insert, "Insert"),
+            (CtKeyCode::F(1), "F1"),
+            (CtKeyCode::F(12), "F12"),
+            (CtKeyCode::Null, "Null"),
         ];
         for (code, expected) in cases {
             assert_eq!(key_code_str(&code), expected);
         }
+    }
+
+    #[test]
+    fn key_events_expose_kind_and_state() {
+        let press = PyKeyEvent::from_crossterm(CtKeyEvent::new(
+            CtKeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(press.code, "q");
+        assert!(press.ctrl);
+        assert!(!press.alt);
+        assert_eq!(press.kind, "press");
+        assert!(press.is_press());
+        assert!(!press.is_release());
+        assert!(!press.is_repeat());
+        assert!(press.state.is_empty());
+
+        let release = PyKeyEvent::from_crossterm(CtKeyEvent::new_with_kind_and_state(
+            CtKeyCode::Enter,
+            KeyModifiers::SHIFT,
+            CtKeyEventKind::Release,
+            CtKeyEventState::KEYPAD,
+        ));
+        assert_eq!(release.code, "Enter");
+        assert_eq!(release.kind, "release");
+        assert!(release.is_release());
+        assert!(release.state.contains(CtKeyEventState::KEYPAD));
+    }
+
+    #[test]
+    fn viewport_variants_round_trip() {
+        assert_eq!(Viewport::Fullscreen().name(), "fullscreen");
+        let inline = Viewport::Inline(5);
+        assert_eq!(inline.name(), "inline");
+        assert_eq!(inline.height(), Some(5));
+        assert!(inline.area().is_none());
+        let fixed = Viewport::Fixed(&Rect::new(1, 2, 3, 4));
+        assert_eq!(fixed.name(), "fixed");
+        assert_eq!(fixed.area().map(|r| r.inner), Some(RRect::new(1, 2, 3, 4)));
+
+        let options = TerminalOptions::new(Some(&inline));
+        assert_eq!(options.inner.viewport, RViewport::Inline(5));
+        assert_eq!(
+            TerminalOptions::new(None).inner.viewport,
+            RViewport::Fullscreen
+        );
     }
 }

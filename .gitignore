@@ -1,0 +1,16 @@
+/target/
+/dist/
+__pycache__/
+*.py[cod]
+*.so
+*.rs.bk
+.idea/
+.vscode/
+.DS_Store
+*.log
+.env
+.env.*
+.venv/
+venv/
+*~
+*.swp

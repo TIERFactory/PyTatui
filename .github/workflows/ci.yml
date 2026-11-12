@@ -1,0 +1,243 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+  MATURIN_VERSION: "v1.8.1"
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "pytatui-check"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Rust fmt
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test
+
+      - name: Python tests
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin pytest
+          maturin develop
+          pytest
+
+  build:
+    name: Build · ${{ matrix.name }}
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            os_type: linux
+
+          - name: Linux x86_64 musl
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            os_type: linux-musl
+
+          - name: Linux aarch64 musl
+            runner: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            os_type: linux-musl
+
+          - name: macOS x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            os_type: macos
+
+          - name: macOS arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            os_type: macos
+
+          - name: Windows x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os_type: windows
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "pytatui-${{ matrix.target }}"
+          cache-on-failure: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: Build wheel (Linux glibc)
+        if: matrix.os_type == 'linux'
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --strip --out dist
+
+      - name: Build wheel (Linux musl)
+        if: matrix.os_type == 'linux-musl'
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: musllinux_1_2
+          args: --release --strip --out dist
+
+      - name: Build wheel (macOS / Windows)
+        if: matrix.os_type != 'linux' && matrix.os_type != 'linux-musl'
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: build
+          target: ${{ matrix.target }}
+          args: --release --strip --out dist
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: GitHub Release & PyPI Publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist/
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: sdist
+          args: --out dist
+
+      - name: Generate & verify SHA256SUMS
+        run: |
+          mkdir -p sha
+          cd dist
+          sha256sum *.whl *.tar.gz > ../sha/SHA256SUMS
+          while read SUM FILE; do
+            echo "Verifying $FILE"
+            echo "$SUM  $FILE" | sha256sum -c --status || { echo "SHA256 mismatch for $FILE"; exit 1; }
+          done < ../sha/SHA256SUMS
+
+      - name: Extract version
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' pyproject.toml | head -1)
+          [ -z "$VERSION" ] && exit 1
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Determine previous tag
+        id: prev
+        run: |
+          # --force: a stale local tag must never fail a release fetch.
+          git fetch --tags --force
+          CURRENT="v${{ steps.version.outputs.version }}"
+          PREV=$(git tag --sort=-v:refname \
+                 | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' \
+                 | grep -v "^${CURRENT}$" \
+                 | head -1 || true)
+          echo "previous=$PREV" >> "$GITHUB_OUTPUT"
+
+      - name: Build release notes
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          PREV="${{ steps.prev.outputs.previous }}"
+          {
+            echo "## pytatui v${VERSION}"
+            echo ""
+            if [ -z "$PREV" ]; then
+              echo "_Initial release_"
+            else
+              echo "### Full changelog"
+              echo "https://github.com/${{ github.repository }}/compare/${PREV}...v${VERSION}"
+            fi
+          } > release_body.md
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ steps.version.outputs.version }}"
+          name: "v${{ steps.version.outputs.version }}"
+          body_path: release_body.md
+          make_latest: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            sha/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

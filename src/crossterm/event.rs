@@ -757,10 +757,43 @@ impl KeyCode {
         }
     }
 
-    /// Human-readable label (`"Enter"`, `"Space"`, `"F1"`, …).
+    /// Human-readable, platform-independent label (`"Enter"`, `"F1"`, `"Left"`, …).
+    ///
+    /// Unlike `crossterm`'s `Display` implementation this deliberately uses the
+    /// same names on every operating system, so Python code does not need to
+    /// branch on the host platform (crossterm prints `"Return"`/`"Delete"` for
+    /// Enter/Backspace on macOS).
     #[getter]
     pub fn label(&self) -> String {
-        self.inner.to_string()
+        match self.inner {
+            CtKeyCode::Char(c) => c.to_string(),
+            CtKeyCode::Enter => "Enter".into(),
+            CtKeyCode::Esc => "Esc".into(),
+            CtKeyCode::Backspace => "Backspace".into(),
+            CtKeyCode::Delete => "Delete".into(),
+            CtKeyCode::Tab => "Tab".into(),
+            CtKeyCode::BackTab => "BackTab".into(),
+            CtKeyCode::Left => "Left".into(),
+            CtKeyCode::Right => "Right".into(),
+            CtKeyCode::Up => "Up".into(),
+            CtKeyCode::Down => "Down".into(),
+            CtKeyCode::Home => "Home".into(),
+            CtKeyCode::End => "End".into(),
+            CtKeyCode::PageUp => "PageUp".into(),
+            CtKeyCode::PageDown => "PageDown".into(),
+            CtKeyCode::Insert => "Insert".into(),
+            CtKeyCode::Null => "Null".into(),
+            CtKeyCode::F(n) => format!("F{n}"),
+            CtKeyCode::CapsLock => "CapsLock".into(),
+            CtKeyCode::ScrollLock => "ScrollLock".into(),
+            CtKeyCode::NumLock => "NumLock".into(),
+            CtKeyCode::PrintScreen => "PrintScreen".into(),
+            CtKeyCode::Pause => "Pause".into(),
+            CtKeyCode::Menu => "Menu".into(),
+            CtKeyCode::KeypadBegin => "KeypadBegin".into(),
+            CtKeyCode::Media(media) => format!("{media:?}"),
+            CtKeyCode::Modifier(modifier) => format!("{modifier:?}"),
+        }
     }
 
     fn __eq__(&self, other: &KeyCode) -> bool {

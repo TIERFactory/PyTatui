@@ -19,8 +19,13 @@ env:
 
 jobs:
   check:
-    name: Check
-    runs-on: ubuntu-latest
+    name: Check · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v5
 
@@ -29,7 +34,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "pytatui-check"
+          shared-key: "pytatui-check-${{ matrix.os }}"
 
       - uses: actions/setup-python@v6
         with:
@@ -38,6 +43,7 @@ jobs:
           cache-dependency-path: "pyproject.toml"
 
       - name: Rust fmt
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
       - name: Rust clippy
@@ -47,12 +53,18 @@ jobs:
         run: cargo test
 
       - name: Python tests
+        shell: bash
         run: |
           python -m venv .venv
-          source .venv/bin/activate
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            source .venv/Scripts/activate
+          else
+            source .venv/bin/activate
+          fi
+          python -m pip install --upgrade pip
           pip install maturin pytest
           maturin develop
-          pytest
+          pytest -q
 
   build:
     name: Build · ${{ matrix.name }}

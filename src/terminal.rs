@@ -45,8 +45,8 @@ use crate::errors::{io_err_to_py, render_err_to_py};
 use crate::layout::{Position, Rect, Size};
 use crate::prompts::{PasswordPrompt, TextPrompt, TextState};
 use crate::widgets::{
-    BarChart, Block, Clear, Gauge, LineGauge, List, ListState, Paragraph, RatatuiMascot, Scrollbar,
-    ScrollbarState, Sparkline, Table, TableState, Tabs,
+    BarChart, Block, Clear, Fill, Gauge, LineGauge, List, ListState, Paragraph, RatatuiLogo,
+    RatatuiMascot, Scrollbar, ScrollbarState, Sparkline, Table, TableState, Tabs,
 };
 
 // ─── Key events ───────────────────────────────────────────────────────────────
@@ -524,7 +524,9 @@ impl Frame {
             Table,
             Canvas,
             Map,
-            Chart
+            Chart,
+            Fill,
+            RatatuiLogo
         );
 
         Err(render_err_to_py(format!(

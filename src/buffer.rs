@@ -647,13 +647,24 @@ impl Buffer {
     }
 
     /// Read the text content of `width` cells starting at `(x, y)`.
-    pub fn get_string(&self, x: u16, y: u16, width: u16) -> String {
-        (x..x + width)
+    /// Read `width` symbols starting at `(x, y)`.
+    ///
+    /// Raises `IndexError` when the requested range is outside the buffer
+    /// instead of panicking upstream.
+    pub fn get_string(&self, x: u16, y: u16, width: u16) -> PyResult<String> {
+        let area = self.inner.area;
+        let end_x = u32::from(x) + u32::from(width);
+        if x >= area.right() || y >= area.bottom() || end_x > u32::from(area.right()) {
+            return Err(PyIndexError::new_err(format!(
+                "range ({x}, {y}, width={width}) is outside buffer area {area:?}"
+            )));
+        }
+        Ok((x..x + width)
             .map(|cx| {
                 let idx = self.inner.index_of(cx, y);
                 self.inner.content[idx].symbol().to_string()
             })
-            .collect()
+            .collect())
     }
 
     /// Reset all cells to blank.

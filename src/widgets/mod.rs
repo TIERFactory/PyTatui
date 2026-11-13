@@ -22,6 +22,7 @@ pub use clear::Clear;
 pub use gauge::{Gauge, LineGauge};
 pub use list::{List, ListState};
 pub use mascot::RatatuiMascot;
+pub use misc::{Fill, RatatuiLogo};
 pub use paragraph::Paragraph;
 pub use scrollbar::{Scrollbar, ScrollbarState};
 pub use sparkline::Sparkline;

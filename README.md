@@ -15,6 +15,11 @@ widgets, layout, text, buffer, symbols, palettes, events (keyboard/mouse/paste/f
 terminal & cursor commands, backend utilities and the terminal driver. See
 [MISSING_BINDINGS.md](MISSING_BINDINGS.md) for the audit that drove this release.
 
+**Using it from an AI agent / writing code against it:** read [AGENTS.md](AGENTS.md) — a
+single-file guide with the mental model, verified copy-paste recipes for every feature, a
+pitfalls table and a complete generated API index. Runnable examples live in `examples/`
+(`headless_api_tour.py`, `agent_quickstart.py`, `agent_dashboard.py`, `agent_render_capture.py`).
+
 ## Installation
 
 ```bash

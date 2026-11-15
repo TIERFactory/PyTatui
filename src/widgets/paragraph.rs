@@ -290,9 +290,11 @@ impl Paragraph {
             .saturating_add(bottom as usize)
     }
 
-    /// Shortest line width needed to avoid any word being wrapped or truncated.
+    /// Maximum upstream Unicode string width, including block borders/padding.
     ///
-    /// Accounts for the block's borders/padding when one is set.
+    /// This matches ratatui's `Paragraph.line_width`, but may be smaller than
+    /// the cell width used for rendering (for example, with halfwidth Katakana
+    /// sound marks), so it does not always prevent clipping.
     pub fn line_width(&self) -> usize {
         let text: RText<'static> = self.text.to_ratatui();
         let width = text

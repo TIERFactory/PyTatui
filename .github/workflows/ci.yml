@@ -39,6 +39,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           cache: "pip"
           cache-dependency-path: "pyproject.toml"
 
@@ -63,12 +64,14 @@ jobs:
           fi
           python -m pip install --upgrade pip
           pip install maturin pytest
-          maturin develop
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python -m pip install --only-binary=:all: "pywinpty==3.1.2"
+          fi
+          maturin develop --locked
           pytest -q
 
   build:
     name: Build · ${{ matrix.name }}
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
 
     strategy:
@@ -133,7 +136,8 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.x"
+          python-version: "3.12"
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
       - name: Build wheel (Linux glibc)
         if: matrix.os_type == 'linux'
@@ -143,7 +147,7 @@ jobs:
           command: build
           target: ${{ matrix.target }}
           manylinux: auto
-          args: --release --strip --out dist
+          args: --release --strip --locked --out dist
 
       - name: Build wheel (Linux musl)
         if: matrix.os_type == 'linux-musl'
@@ -153,7 +157,7 @@ jobs:
           command: build
           target: ${{ matrix.target }}
           manylinux: musllinux_1_2
-          args: --release --strip --out dist
+          args: --release --strip --locked --out dist
 
       - name: Build wheel (macOS / Windows)
         if: matrix.os_type != 'linux' && matrix.os_type != 'linux-musl'
@@ -162,7 +166,7 @@ jobs:
           maturin-version: ${{ env.MATURIN_VERSION }}
           command: build
           target: ${{ matrix.target }}
-          args: --release --strip --out dist
+          args: --release --strip --locked --out dist
 
       - uses: actions/upload-artifact@v5
         with:
@@ -171,10 +175,130 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  wheel-test:
+    name: Wheel · ${{ matrix.os }} · Python ${{ matrix.python }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel]
+        python: ["3.10", "3.x"]
+        exclude:
+          # The hosted Python distribution does not provide 3.10 for Windows ARM64.
+          - os: windows-11-arm
+            python: "3.10"
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            architecture: x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            architecture: arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            architecture: x64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            architecture: arm64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            architecture: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            architecture: x64
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.architecture }}
+          check-latest: true
+
+      - name: Install the release wheel and test it
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python -m pip install --only-binary=:all: "pywinpty==3.1.2"
+          fi
+          python -m pip install --force-reinstall --no-deps dist/*.whl
+          python -c "import pathlib, sys, pytatui, pytatui._pytatui as native; paths = [pathlib.Path(pytatui.__file__).resolve(), pathlib.Path(native.__file__).resolve()]; print('Wheel imports:', *paths); assert all(p.is_relative_to(pathlib.Path(sys.prefix).resolve()) for p in paths)"
+          python -m pytest -q
+
+  wheel-test-musl:
+    name: Musl wheel · ${{ matrix.target }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist
+
+      - name: Install and smoke-test the wheel in Alpine
+        run: |
+          for version in 3.10 3; do
+            docker run --rm -v "$PWD:/work" -w /work "python:${version}-alpine" sh -ec '
+              python --version
+              python -m pip install pytest
+              python -m pip install --force-reinstall --no-deps dist/*.whl
+              python -c "import pathlib, sys, pytatui, pytatui._pytatui as native; paths = [pathlib.Path(pytatui.__file__).resolve(), pathlib.Path(native.__file__).resolve()]; print(\"Wheel imports:\", *paths); assert all(p.is_relative_to(pathlib.Path(sys.prefix).resolve()) for p in paths)"
+              python -m pytest -q \
+                tests/python/test_bindings_terminal_extra.py::test_persistent_terminal_completed_frames_and_diffs \
+                tests/python/test_regressions.py::test_headless_draw_renders_and_expires_frame \
+                tests/python/test_inline_viewport.py::TestDrawingInline::test_the_default_still_takes_over_the_screen
+            '
+          done
+
+  typing:
+    name: Typing · Linux x86_64 · Python 3.12
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v6
+        with:
+          name: wheels-x86_64-unknown-linux-gnu
+          path: dist
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check Python lint, types, and native stubs
+        run: |
+          python -m pip install "mypy==2.4.1" "ruff==0.17.5"
+          python -m pip install --force-reinstall --no-deps dist/*.whl
+          python -m ruff check .
+          python -m mypy python/pytatui tests/typing_examples.py
+          MYPYPATH=python python -m mypy.stubtest pytatui._pytatui --allowlist tests/stubtest_allowlist.txt --concise
+
   release:
     name: GitHub Release & PyPI Publish
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, build, wheel-test, wheel-test-musl, typing]
     runs-on: ubuntu-latest
     environment: pypi
 
@@ -186,6 +310,17 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: Extract version and verify tag
+        id: version
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          [ -n "$VERSION" ] || { echo "::error::Project version is empty"; exit 1; }
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match project version v$VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v6
         with:
@@ -209,13 +344,6 @@ jobs:
             echo "Verifying $FILE"
             echo "$SUM  $FILE" | sha256sum -c --status || { echo "SHA256 mismatch for $FILE"; exit 1; }
           done < ../sha/SHA256SUMS
-
-      - name: Extract version
-        id: version
-        run: |
-          VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' pyproject.toml | head -1)
-          [ -z "$VERSION" ] && exit 1
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Determine previous tag
         id: prev
@@ -245,10 +373,10 @@ jobs:
           } > release_body.md
 
       - name: Publish to PyPI
+        # A duplicate filename must fail rather than hide a different artifact.
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
-          skip-existing: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

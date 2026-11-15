@@ -1,6 +1,6 @@
 """pytatui — Python bindings for Ratatui."""
 
-from ._pytatui import (
+from ._pytatui import (  # noqa: I001 - keep public names in API order
     AccentedPalette,
     Alignment,
     AnsiColor,
@@ -396,6 +396,7 @@ from ._pytatui import (
     try_restore,
     window_size,
 )
+from ._terminal_modes import managed_input_modes
 from .app import AsyncTerminal, run_app, run_app_async
 
 __all__ = [
@@ -779,6 +780,7 @@ __all__ = [
     "init_with_options",
     "is_raw_mode_enabled",
     "is_tty",
+    "managed_input_modes",
     "poll",
     "prompt_password",
     "prompt_text",

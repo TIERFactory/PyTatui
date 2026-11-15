@@ -2286,6 +2286,8 @@ impl ClipboardSelection {
 /// Copy content to the terminal host clipboard with OSC 52.
 ///
 /// Requires a terminal emulator (or multiplexer) that understands OSC 52.
+/// Success means the request was written, not that the clipboard changed:
+/// terminals may ignore or restrict it. This does not read the OS clipboard.
 ///
 /// ```python
 /// from pytatui import CopyToClipboard

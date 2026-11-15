@@ -23,7 +23,10 @@ use crossterm::{
         KeyEventState as CtKeyEventState, KeyModifiers,
     },
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+        is_raw_mode_enabled,
+    },
 };
 use ratatui::{
     CompletedFrame as RCompletedFrame, Frame as RFrame, Terminal as RTerminal,
@@ -681,11 +684,11 @@ impl Frame {
             return Ok(());
         }
         if let Ok(line) = widget.extract::<PyRef<'_, Line>>() {
-            frame.render_widget(line.to_ratatui(), a);
+            line.render_cell_aware(a, frame.buffer_mut());
             return Ok(());
         }
         if let Ok(text) = widget.extract::<PyRef<'_, Text>>() {
-            frame.render_widget(text.to_ratatui(), a);
+            text.render_cell_aware(a, frame.buffer_mut());
             return Ok(());
         }
         // Shadow's wrapper type lives in a private module; infer it from Block.
@@ -931,6 +934,11 @@ type RatTerminal = RTerminal<DriverBackend>;
 /// `Terminal` must only be used from the thread that created it — async
 /// applications should use `AsyncTerminal` (see `pytatui.app`) instead.
 ///
+/// Raw mode already reported as enabled by Crossterm is left enabled on
+/// restore. On Unix, Crossterm's query only tracks its own raw-mode calls.
+/// This snapshot does not coordinate overlapping or out-of-order terminal
+/// contexts, or direct calls to `disable_raw_mode` or module-level `restore`.
+///
 /// ```python
 /// with Terminal() as term:
 ///     while True:
@@ -947,6 +955,9 @@ pub struct Terminal {
     viewport: RViewport,
     use_alt_screen: bool,
     alt_screen: bool,
+    owns_raw_mode: bool,
+    clear_pending: bool,
+    cursor_pending: bool,
 }
 
 impl Terminal {
@@ -959,43 +970,55 @@ impl Terminal {
             viewport,
             use_alt_screen,
             alt_screen: false,
+            owns_raw_mode: false,
+            clear_pending: false,
+            cursor_pending: false,
         }
     }
 
     /// Enter raw mode, optionally the alternate screen, and create the driver.
     fn start(&mut self) -> PyResult<()> {
-        enable_raw_mode().map_err(io_err_to_py)?;
+        if !is_raw_mode_enabled().map_err(io_err_to_py)? {
+            enable_raw_mode().map_err(io_err_to_py)?;
+            self.owns_raw_mode = true;
+        }
         let backend = DriverBackend::Crossterm(CrosstermBackend::new(io::stdout()));
         if self.use_alt_screen {
-            if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
-                let _ = execute!(io::stdout(), LeaveAlternateScreen);
-                let _ = disable_raw_mode();
-                return Err(io_err_to_py(err));
-            }
+            // A failed write can still have entered the alternate screen.
             self.alt_screen = true;
+            if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+                return Err(self.start_error(err));
+            }
         }
         let options = RTerminalOptions {
             viewport: self.viewport.clone(),
         };
         let terminal = match RTerminal::with_options(backend, options) {
             Ok(terminal) => terminal,
-            Err(err) => {
-                // Roll back the terminal modes we just enabled so a failed
-                // start does not strand the user on the alternate screen.
-                if self.alt_screen {
-                    let _ = execute!(io::stdout(), LeaveAlternateScreen);
-                    self.alt_screen = false;
-                }
-                let _ = disable_raw_mode();
-                return Err(io_err_to_py(err));
-            }
+            Err(err) => return Err(self.start_error(err)),
         };
         self.inner = Some(terminal);
+        self.clear_pending = !self.use_alt_screen;
+        self.cursor_pending = true;
         self.entered = true;
         Ok(())
     }
 
+    fn start_error(&mut self, err: io::Error) -> PyErr {
+        match self.restore() {
+            Ok(()) => io_err_to_py(err),
+            Err(cleanup) => io_err_to_py(io::Error::other(format!(
+                "{err}; terminal setup rollback failed: {cleanup}"
+            ))),
+        }
+    }
+
     fn get(&mut self) -> PyResult<&mut RatTerminal> {
+        if !self.entered {
+            return Err(PyRuntimeError::new_err(
+                "Terminal not initialised — use `with Terminal() as t:`",
+            ));
+        }
         self.inner.as_mut().ok_or_else(|| {
             PyRuntimeError::new_err("Terminal not initialised — use `with Terminal() as t:`")
         })
@@ -1070,6 +1093,9 @@ impl Terminal {
             viewport,
             use_alt_screen: false,
             alt_screen: false,
+            owns_raw_mode: false,
+            clear_pending: false,
+            cursor_pending: false,
         })
     }
 
@@ -1077,6 +1103,9 @@ impl Terminal {
         if !slf.entered {
             if slf.headless {
                 return Err(PyRuntimeError::new_err("headless Terminal is closed"));
+            }
+            if slf.inner.is_some() || slf.owns_raw_mode || slf.alt_screen {
+                slf.restore()?;
             }
             slf.start()?;
         }
@@ -1089,53 +1118,59 @@ impl Terminal {
         _exc_val: &Bound<'_, PyAny>,
         _exc_tb: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        self.restore()?;
+        if let Err(err) = self.restore() {
+            if _exc_val.is_none() {
+                return Err(err);
+            }
+            report_cleanup_error(&err);
+        }
         Ok(false)
     }
 
-    /// Restore the terminal (raw mode off, alternate screen left).
+    /// Restore the terminal, disabling raw mode only if this driver enabled it.
+    ///
+    /// All cleanup steps are attempted. Failed steps can be retried by calling
+    /// `restore` again on the same terminal.
     pub fn restore(&mut self) -> PyResult<()> {
         if self.headless {
             self.inner = None;
             self.entered = false;
             return Ok(());
         }
-        if self.entered {
-            let mut first_error = None;
-            if let Some(term) = self.inner.as_mut() {
-                if !self.alt_screen
-                    && let Err(err) = term.clear()
-                {
-                    first_error.get_or_insert(err);
-                }
-                if let Err(err) = term.show_cursor() {
-                    first_error.get_or_insert(err);
+        self.entered = false;
+        let mut errors = Vec::new();
+        if let Some(term) = self.inner.as_mut() {
+            if self.clear_pending {
+                match term.clear() {
+                    Ok(()) => self.clear_pending = false,
+                    Err(err) => errors.push(format!("clear viewport: {err}")),
                 }
             }
-            let raw_restored = match disable_raw_mode() {
-                Ok(()) => true,
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    false
+            if self.cursor_pending {
+                match term.show_cursor() {
+                    Ok(()) => self.cursor_pending = false,
+                    Err(err) => errors.push(format!("show cursor: {err}")),
                 }
-            };
-            if self.alt_screen {
-                match execute!(io::stdout(), LeaveAlternateScreen) {
-                    Ok(()) => self.alt_screen = false,
-                    Err(err) => {
-                        first_error.get_or_insert(err);
-                    }
-                }
-            }
-            if raw_restored && !self.alt_screen {
-                self.entered = false;
-                self.inner = None;
-            }
-            if let Some(err) = first_error {
-                return Err(io_err_to_py(err));
             }
         }
-        Ok(())
+        if self.alt_screen {
+            match execute!(io::stdout(), LeaveAlternateScreen) {
+                Ok(()) => self.alt_screen = false,
+                Err(err) => errors.push(format!("leave alternate screen: {err}")),
+            }
+        }
+        if self.owns_raw_mode {
+            match disable_raw_mode() {
+                Ok(()) => self.owns_raw_mode = false,
+                Err(err) => errors.push(format!("disable raw mode: {err}")),
+            }
+        }
+        if errors.is_empty() {
+            self.inner = None;
+            Ok(())
+        } else {
+            Err(io_err_to_py(io::Error::other(errors.join("; "))))
+        }
     }
 
     /// Render one frame with a callback that may raise.
@@ -1482,6 +1517,13 @@ impl Terminal {
 
 // ─── Bootstrap helpers ───────────────────────────────────────────────────────
 
+fn report_cleanup_error(error: &PyErr) {
+    use std::io::Write;
+
+    // Reporting must not replace an application exception if stderr is broken.
+    let _ = writeln!(io::stderr(), "pytatui: terminal cleanup failed: {error}");
+}
+
 /// Build and start a terminal for the module-level helpers.
 fn started_terminal(viewport: RViewport, use_alt_screen: bool) -> PyResult<Terminal> {
     let mut terminal = Terminal::configured(viewport, use_alt_screen);
@@ -1526,12 +1568,19 @@ pub fn try_init_with_options(options: &TerminalOptions) -> PyResult<Terminal> {
     init_with_options(options)
 }
 
-fn restore_terminal() -> io::Result<()> {
-    // Disabling raw mode first is important as it has more side effects than
-    // leaving the alternate screen buffer.
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-    Ok(())
+fn restore_terminal(owns_raw_mode: bool) -> io::Result<()> {
+    let mut errors = Vec::new();
+    if let Err(err) = execute!(io::stdout(), LeaveAlternateScreen) {
+        errors.push(format!("leave alternate screen: {err}"));
+    }
+    if owns_raw_mode && let Err(err) = disable_raw_mode() {
+        errors.push(format!("disable raw mode: {err}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(errors.join("; ")))
+    }
 }
 
 /// Restore the terminal to its original state.
@@ -1541,8 +1590,10 @@ fn restore_terminal() -> io::Result<()> {
 /// to handle them.
 #[pyfunction]
 pub fn restore() {
-    if let Err(err) = restore_terminal() {
-        eprintln!("Failed to restore terminal: {err}");
+    use std::io::Write;
+
+    if let Err(err) = restore_terminal(true) {
+        let _ = writeln!(io::stderr(), "Failed to restore terminal: {err}");
     }
 }
 
@@ -1551,13 +1602,14 @@ pub fn restore() {
 /// Upstream `ratatui::try_restore`.
 #[pyfunction]
 pub fn try_restore() -> PyResult<()> {
-    restore_terminal().map_err(io_err_to_py)
+    restore_terminal(true).map_err(io_err_to_py)
 }
 
 /// Initialize a terminal, run `app(terminal)`, then restore the terminal.
 ///
 /// Returns whatever `app` returns. The terminal is restored even when `app`
-/// raises, matching upstream `ratatui::run`.
+/// raises. A cleanup failure is raised after a successful app or reported to
+/// stderr without replacing an app exception.
 ///
 /// ```python
 /// def app(term):
@@ -1571,24 +1623,33 @@ pub fn try_restore() -> PyResult<()> {
 #[pyfunction]
 pub fn run(py: Python<'_>, app: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     let terminal = init()?;
-    let py_terminal = Py::new(py, terminal)?;
+    let owns_raw_mode = terminal.owns_raw_mode;
+    let py_terminal = match Py::new(py, terminal) {
+        Ok(terminal) => terminal,
+        Err(err) => {
+            if let Err(cleanup) = restore_terminal(owns_raw_mode) {
+                report_cleanup_error(&io_err_to_py(cleanup));
+            }
+            return Err(err);
+        }
+    };
     let result = app.call1((py_terminal.clone_ref(py),));
 
     // Restore on the same object (so `Terminal.__repr__` and any user-held
-    // reference stay consistent); fall back to the global restore when the
+    // reference stay consistent); fall back to the owned modes when the
     // object is borrowed elsewhere.
-    match py_terminal.try_borrow_mut(py) {
-        Ok(mut terminal) => {
-            let _ = terminal.restore();
-        }
-        Err(_) => {
-            let _ = restore_terminal();
-        }
-    }
+    let cleanup = match py_terminal.try_borrow_mut(py) {
+        Ok(mut terminal) => terminal.restore(),
+        Err(_) => restore_terminal(owns_raw_mode).map_err(io_err_to_py),
+    };
 
-    match result {
-        Ok(value) => Ok(value.unbind()),
-        Err(err) => Err(err),
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value.unbind()),
+        (Ok(_), Err(err)) | (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(cleanup)) => {
+            report_cleanup_error(&cleanup);
+            Err(err)
+        }
     }
 }
 

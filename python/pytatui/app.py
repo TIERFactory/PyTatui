@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -22,6 +21,7 @@ from ._pytatui import (
     TerminalOptions,
     WindowSize,
 )
+from ._terminal_modes import _report_cleanup_error
 
 
 class _AsyncEventStream:
@@ -85,21 +85,42 @@ class AsyncTerminal:
         self._pending_events: deque[Event] = deque()
 
     async def __aenter__(self) -> AsyncTerminal:
-        self._term = (
+        if self._term is not None:
+            raise RuntimeError("AsyncTerminal is already active")
+        term = (
             Terminal.with_options(self._options)
             if self._options is not None
             else Terminal(self._inline_height)
         )
-        self._term.__enter__()
+        try:
+            term.__enter__()
+        except BaseException:
+            try:
+                term.restore()
+            except BaseException as error:
+                self._term = term
+                _report_cleanup_error(error)
+            raise
+        self._term = term
         return self
 
     async def __aexit__(self, *args: object) -> bool:
-        if self._term is not None:
-            with contextlib.suppress(Exception):
-                self._term.restore()
-            self._term = None
-            self._pending_events.clear()
+        try:
+            self.restore()
+        except BaseException as error:
+            if len(args) < 2 or args[1] is None:
+                raise
+            _report_cleanup_error(error)
         return False
+
+    def restore(self) -> None:
+        """Restore the driver; a failed restore can be retried."""
+        if self._term is not None:
+            try:
+                self._term.restore()
+            finally:
+                self._pending_events.clear()
+            self._term = None
 
     def draw(self, draw_fn: Callable[[Frame], None]) -> CompletedFrame:
         """Render one frame on the event-loop thread."""

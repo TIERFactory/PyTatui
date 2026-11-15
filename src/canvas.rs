@@ -15,7 +15,9 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use pyo3::PyTraverseError;
 use pyo3::exceptions::PyTypeError;
+use pyo3::gc::PyVisit;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use ratatui::Frame as RFrame;
@@ -63,6 +65,16 @@ fn styled_line(value: &Bound<'_, PyAny>, style: Option<&Style>) -> PyResult<RTex
 }
 
 // ─── internal shape representation ───────────────────────────────────────────
+
+#[derive(Debug)]
+struct ShapeCallback(Py<PyAny>);
+
+impl Clone for ShapeCallback {
+    fn clone(&self) -> Self {
+        // Each traversed shape must own a corresponding Python reference.
+        Python::attach(|py| Self(self.0.clone_ref(py)))
+    }
+}
 
 /// One drawable canvas primitive in canvas (`f64`) coordinates.
 #[derive(Clone, Debug)]
@@ -119,7 +131,7 @@ enum Shape {
         y: f64,
         line: RTextLine<'static>,
     },
-    Custom(Arc<Py<PyAny>>),
+    Custom(ShapeCallback),
 }
 
 /// Draw (or print) one shape onto the upstream canvas context.
@@ -353,7 +365,7 @@ impl Recorder {
 
     fn draw(&self, shape: Shape) -> PyResult<()> {
         match shape {
-            Shape::Custom(callback) => run_paint_callback(&callback, self),
+            Shape::Custom(callback) => run_paint_callback(&callback.0, self),
             shape => {
                 self.push(Op::Draw(shape));
                 Ok(())
@@ -839,12 +851,12 @@ fn parse_shape(shape: &Bound<'_, PyAny>) -> PyResult<Shape> {
         });
     }
     if shape.is_callable() {
-        return Ok(Shape::Custom(Arc::new(shape.clone().unbind())));
+        return Ok(Shape::Custom(ShapeCallback(shape.clone().unbind())));
     }
     if shape.hasattr("draw")? {
         let draw = shape.getattr("draw")?;
         if draw.is_callable() {
-            return Ok(Shape::Custom(Arc::new(draw.unbind())));
+            return Ok(Shape::Custom(ShapeCallback(draw.unbind())));
         }
     }
     let name = shape
@@ -1181,7 +1193,7 @@ fn render_canvas(canvas: &Canvas, area: Rect, buf: &mut Buffer) -> PyResult<()> 
             );
             for shape in &canvas.shapes {
                 if let Shape::Custom(callback) = shape {
-                    if let Err(callback_error) = run_paint_callback(callback, &recorder) {
+                    if let Err(callback_error) = run_paint_callback(&callback.0, &recorder) {
                         *error.borrow_mut() = Some(callback_error);
                         return;
                     }
@@ -1235,6 +1247,22 @@ impl Canvas {
             height,
             ..Self::default()
         }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.paint_func)?;
+        for shape in &self.shapes {
+            if let Shape::Custom(callback) = shape {
+                visit.call(&callback.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        drop(self.paint_func.take());
+        self.shapes
+            .retain(|shape| !matches!(shape, Shape::Custom(_)));
     }
 
     /// Wrap the canvas in a [`Block`].

@@ -56,6 +56,7 @@ def run_in_pty(
     import fcntl
     import pty
     import select
+    import signal
     import struct
     import termios
     import time
@@ -66,38 +67,64 @@ def run_in_pty(
         os.environ["PYTHONPATH"] = os.pathsep.join(sys.path)
         os.execv(sys.executable, [sys.executable, "-c", textwrap.dedent(source)])
 
-    # A pty starts out 0x0, and a backend with no room to draw in fails
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    os.set_blocking(fd, False)
-
     chunks = []
-    sent = False
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        ready, _, _ = select.select([fd], [], [], 0.2)
-        if not ready:
-            if os.waitpid(pid, os.WNOHANG)[0]:
-                break
-            continue
-        try:
-            data = os.read(fd, 65536)
-        except OSError:
-            break
-        if not data:
-            break
-        chunks.append(data)
-        if send_on is not None and not sent and send_on in b"".join(chunks):
-            os.write(fd, b"\r")
-            sent = True
-        if CURSOR_REPORT in data:
-            # An inline viewport asks where the cursor is before its first frame
-            os.write(fd, b"\x1b[20;1R")
-
-    os.close(fd)
+    reaped = False
+    status = 0
     try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+        # A pty starts out 0x0, and a backend with no room to draw in fails
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.set_blocking(fd, False)
+        sent = False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select(
+                [fd], [], [], max(0, min(0.2, deadline - time.monotonic()))
+            )
+            if not ready:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    reaped = True
+                    break
+                continue
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            if send_on is not None and not sent and send_on in b"".join(chunks):
+                os.write(fd, b"\r")
+                sent = True
+            if CURSOR_REPORT in data:
+                # An inline viewport asks where the cursor is before its first frame
+                os.write(fd, b"\x1b[20;1R")
+
+        while not reaped:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                reaped = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"PTY child timed out; output: {b''.join(chunks)!r}")
+            time.sleep(min(0.01, remaining))
+    finally:
+        os.close(fd)
+        if not reaped:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+    if status:
+        raise AssertionError(
+            f"PTY child failed with exit code {os.waitstatus_to_exitcode(status)}; "
+            f"output: {b''.join(chunks)!r}"
+        )
     return b"".join(chunks)
 
 

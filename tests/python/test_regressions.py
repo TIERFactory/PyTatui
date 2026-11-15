@@ -2,7 +2,6 @@ import asyncio
 import time
 
 import pytest
-
 from pytatui import (
     AsyncTerminal,
     Buffer,
@@ -19,9 +18,11 @@ from pytatui import (
     Paragraph,
     Rect,
     Span,
-    TestBackend as MemoryBackend,
     Text,
     TextState,
+)
+from pytatui import (
+    TestBackend as MemoryBackend,
 )
 
 
@@ -89,7 +90,7 @@ def test_empty_text_is_one_line():
 
 
 def test_extended_key_codes_and_modifiers_are_preserved():
-    modifiers = getattr(KeyModifiers, "super")() | KeyModifiers.hyper()
+    modifiers = KeyModifiers.super() | KeyModifiers.hyper()
     event = KeyEvent(KeyCode.media(MediaKeyCode.Play), modifiers)
     assert event.code == "Media(Play)"
     assert event.key_code.media_key == MediaKeyCode.Play

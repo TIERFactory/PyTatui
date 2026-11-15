@@ -4,8 +4,167 @@
 use crate::style::Style;
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use ratatui::buffer::{Buffer as RBuffer, CellWidth};
+use ratatui::layout::{Alignment as RAlignment, Rect as RRect};
 use ratatui::style::Style as RStyle;
 use ratatui::text::{Line as RLine, Masked as RMasked, Span as RSpan, Text as RText};
+use ratatui::widgets::Widget;
+
+// ─── Cell-aware widget rendering ─────────────────────────────────────────────
+
+fn rendered_span_width(span: &RSpan<'_>) -> usize {
+    span.styled_graphemes(RStyle::default())
+        .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
+        .sum()
+}
+
+pub(crate) fn rendered_line_width(line: &RLine<'_>) -> usize {
+    line.spans.iter().map(rendered_span_width).sum()
+}
+
+/// Ratatui's Line widget reserves a column for controls it does not draw.
+fn control_layout_width(content: &str) -> usize {
+    let mut chars = content.chars().peekable();
+    let mut width = 0;
+    while let Some(ch) = chars.next() {
+        if ch.is_control() {
+            width += 1;
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+        }
+    }
+    width
+}
+
+fn widget_span_width(span: &RSpan<'_>) -> usize {
+    rendered_span_width(span) + control_layout_width(span.content.as_ref())
+}
+
+/// Skip graphemes omitted by styled_graphemes: controls, with CRLF as one.
+fn skip_controls(content: &str, start: usize, end: usize, remaining: &mut usize) -> Option<usize> {
+    let mut chars = content[start..end].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        let mut next = start + offset + ch.len_utf8();
+        if ch == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+            chars.next();
+            next += 1;
+        }
+        *remaining -= 1;
+        if *remaining == 0 {
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// The widest suffix that fits, keeping partial wide graphemes off the buffer.
+fn widget_span_suffix<'a>(span: &'a RSpan<'_>, width: usize, skipped: usize) -> (&'a str, usize) {
+    let content = span.content.as_ref();
+    let mut remaining = skipped;
+    let mut previous_end = 0;
+    for grapheme in span.styled_graphemes(RStyle::default()) {
+        // Each symbol is a slice of this span's content.
+        let start = grapheme.symbol.as_ptr().addr() - content.as_ptr().addr();
+        if let Some(offset) = skip_controls(content, previous_end, start, &mut remaining) {
+            return (&content[offset..], width - skipped);
+        }
+        previous_end = start + grapheme.symbol.len();
+        let grapheme_width = usize::from(grapheme.symbol.cell_width());
+        if grapheme_width > remaining {
+            let partial_width = grapheme_width - remaining;
+            return (&content[previous_end..], width - skipped - partial_width);
+        }
+        remaining -= grapheme_width;
+        if remaining == 0 {
+            return (&content[previous_end..], width - skipped);
+        }
+    }
+    if let Some(offset) = skip_controls(content, previous_end, content.len(), &mut remaining) {
+        return (&content[offset..], width - skipped);
+    }
+    (&content[content.len()..], 0)
+}
+
+fn render_line_cell_aware(
+    line: &RLine<'_>,
+    area: RRect,
+    buffer: &mut RBuffer,
+    parent_alignment: Option<RAlignment>,
+) {
+    let area = area.intersection(buffer.area);
+    if area.is_empty() {
+        return;
+    }
+    let area = RRect { height: 1, ..area };
+    let widths: Vec<_> = line.spans.iter().map(widget_span_width).collect();
+
+    // Preserve every upstream edge case when its own widths already agree.
+    if line
+        .spans
+        .iter()
+        .zip(&widths)
+        .all(|(span, width)| span.width() == *width)
+    {
+        let mut line = line.clone();
+        if line.alignment.is_none() {
+            line.alignment = parent_alignment;
+        }
+        Widget::render(&line, area, buffer);
+        return;
+    }
+
+    let line_width = widths
+        .iter()
+        .fold(0usize, |sum, width| sum.saturating_add(*width));
+    if line_width == 0 {
+        return;
+    }
+    buffer.set_style(area, line.style);
+    let area_width = usize::from(area.width);
+    let alignment = line
+        .alignment
+        .or(parent_alignment)
+        .unwrap_or(RAlignment::Left);
+    let difference = line_width.abs_diff(area_width);
+    let offset = match alignment {
+        RAlignment::Left => 0,
+        RAlignment::Center => difference / 2,
+        RAlignment::Right => difference,
+    };
+    let (mut cursor, mut skip) = if line_width <= area_width {
+        (offset, 0)
+    } else {
+        (0, offset)
+    };
+
+    for (span, width) in line.spans.iter().zip(widths) {
+        if skip >= width {
+            skip -= width;
+            continue;
+        }
+        let available = width - skip;
+        let (content, suffix_width) = if skip == 0 {
+            (span.content.as_ref(), width)
+        } else {
+            widget_span_suffix(span, width, skip)
+        };
+        skip = 0;
+        cursor = cursor.saturating_add(available.saturating_sub(suffix_width));
+        if cursor >= area_width {
+            break;
+        }
+        let x_offset = cursor as u16;
+        let span_area = RRect {
+            x: area.x + x_offset,
+            y: area.y,
+            width: area.width - x_offset,
+            height: 1,
+        };
+        Widget::render(RSpan::styled(content, span.style), span_area, buffer);
+        cursor = cursor.saturating_add(suffix_width);
+    }
+}
 
 // ─── Span ────────────────────────────────────────────────────────────────────
 
@@ -160,9 +319,23 @@ impl Span {
         self.line_with_alignment("right")
     }
 
+    /// Return the upstream Unicode string width, not necessarily rendered cell width.
+    ///
+    /// Buffer rendering filters controls and measures each grapheme using ratatui's
+    /// `CellWidth`, which adjusts halfwidth Katakana sound marks. Use
+    /// `rendered_width()` to measure the cells used by buffer writes.
     pub fn width(&self) -> usize {
         self.to_ratatui().width()
     }
+
+    /// Sum ratatui's cell widths for this span's non-control graphemes.
+    ///
+    /// Unlike `width()`, this matches buffer writes. Line and Text widgets retain
+    /// upstream spacing for controls, and actual terminals may render differently.
+    pub fn rendered_width(&self) -> usize {
+        rendered_span_width(&self.to_ratatui())
+    }
+
     fn __str__(&self) -> &str {
         &self.content
     }
@@ -197,6 +370,11 @@ impl Line {
             line = line.style(s.inner);
         }
         line
+    }
+
+    /// Render this line with cell-aware span layout; for Frame dispatch.
+    pub(crate) fn render_cell_aware(&self, area: RRect, buffer: &mut RBuffer) {
+        render_line_cell_aware(&self.to_ratatui(), area, buffer, None);
     }
 }
 
@@ -352,9 +530,24 @@ impl Line {
     pub fn spans(&self) -> Vec<Span> {
         self.spans.clone()
     }
+
+    /// Sum the upstream Unicode string widths of the individual spans.
+    ///
+    /// This can differ from the cell width used by buffer rendering, which
+    /// measures each grapheme separately. Use `rendered_width()` for buffer writes.
     pub fn width(&self) -> usize {
         self.spans.iter().map(|s| s.width()).sum()
     }
+
+    /// Sum non-control grapheme cell widths across the spans.
+    ///
+    /// Direct Line widget layout retains ratatui's spacing for control characters,
+    /// so its layout width can exceed this value. Other built-in widgets may
+    /// still use upstream Line layout for their titles or labels.
+    pub fn rendered_width(&self) -> usize {
+        self.spans.iter().map(Span::rendered_width).sum()
+    }
+
     fn __str__(&self) -> String {
         self.spans
             .iter()
@@ -392,6 +585,16 @@ impl Text {
             };
         }
         t
+    }
+
+    /// Render this text with cell-aware line layout; for Frame dispatch.
+    pub(crate) fn render_cell_aware(&self, area: RRect, buffer: &mut RBuffer) {
+        let text = self.to_ratatui();
+        let area = area.intersection(buffer.area);
+        buffer.set_style(area, text.style);
+        for (line, line_area) in text.lines.iter().zip(area.rows()) {
+            render_line_cell_aware(line, line_area, buffer, text.alignment);
+        }
     }
 }
 
@@ -460,8 +663,21 @@ impl Text {
     pub fn height(&self) -> usize {
         self.lines.len()
     }
+
+    /// Maximum upstream Unicode string width among the lines.
     pub fn width(&self) -> usize {
         self.lines.iter().map(|l| l.width()).max().unwrap_or(0)
+    }
+
+    /// Maximum non-control grapheme cell width among the lines.
+    ///
+    /// Direct Text widget layout retains ratatui's spacing for controls.
+    pub fn rendered_width(&self) -> usize {
+        self.lines
+            .iter()
+            .map(Line::rendered_width)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Left-align this text (shortcut for `alignment("left")`).

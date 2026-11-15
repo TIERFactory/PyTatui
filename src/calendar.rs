@@ -11,7 +11,9 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use pyo3::PyTraverseError;
 use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::gc::PyVisit;
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::Rect as RRect;
@@ -257,10 +259,24 @@ impl CalendarEventStore {
 
 // ─── Monthly ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum EventSource {
     Store(CalendarEventStore),
-    Callback(Arc<Py<PyAny>>),
+    Callback(Option<Py<PyAny>>),
+}
+
+impl Clone for EventSource {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Store(store) => Self::Store(store.clone()),
+            // Each traversed calendar must own a corresponding Python reference.
+            Self::Callback(callback) => Self::Callback(
+                callback
+                    .as_ref()
+                    .map(|callback| Python::attach(|py| callback.clone_ref(py))),
+            ),
+        }
+    }
 }
 
 enum ActiveStyler<'a> {
@@ -358,10 +374,11 @@ impl Monthly {
         let error = RefCell::new(None);
         let styler = match &self.events {
             EventSource::Store(store) => ActiveStyler::Store(store.lock().clone()),
-            EventSource::Callback(callback) => ActiveStyler::Callback {
+            EventSource::Callback(Some(callback)) => ActiveStyler::Callback {
                 callback,
                 error: &error,
             },
+            EventSource::Callback(None) => ActiveStyler::Store(REventStore::default()),
         };
         frame.render_widget(self.to_ratatui(styler), area);
         match error.into_inner() {
@@ -385,13 +402,13 @@ impl Monthly {
         let events = if let Ok(store) = events.extract::<CalendarEventStore>() {
             EventSource::Store(store)
         } else if events.is_callable() {
-            EventSource::Callback(Arc::new(events.clone().unbind()))
+            EventSource::Callback(Some(events.clone().unbind()))
         } else if events.hasattr("get_style")? {
             let callback = events.getattr("get_style")?;
             if !callback.is_callable() {
                 return Err(PyTypeError::new_err("get_style must be callable"));
             }
-            EventSource::Callback(Arc::new(callback.unbind()))
+            EventSource::Callback(Some(callback.unbind()))
         } else {
             return Err(PyTypeError::new_err(
                 "events must be a CalendarEventStore or a callable taking a CalendarDate",
@@ -406,6 +423,19 @@ impl Monthly {
             show_month_header: None,
             show_weekdays_header: None,
         })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let EventSource::Callback(callback) = &self.events {
+            visit.call(callback)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        if let EventSource::Callback(callback) = &mut self.events {
+            drop(callback.take());
+        }
     }
 
     /// Wrap the calendar in a `Block`.

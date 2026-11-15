@@ -38,11 +38,11 @@ counts, diffs, or viewport state must persist across draws.
 | Custom backends | `Terminal.with_backend` accepts `TestBackend`, not an arbitrary Python backend. The real terminal uses Crossterm; `CrosstermBackend` writes to stdout and does not expose Rust writer borrow handles. |
 | Buffer and frame borrowing | `Frame.buffer_mut()`, `Terminal.current_buffer_mut()`, backend snapshots, and `Buffer.cell_mut()` / `get_mut()` return detached copies. Commit changes with the corresponding `set_*` or `edit_*` method. These copies add overhead. A `Frame` expires at the end of its callback. |
 | Rich text | `Gauge.label()` and `Tabs.divider()` accept at most one styled span. Other one-line widget fields reject multi-line `Text`; `Table.highlight_symbol()` also supports multi-line `Text`. Canvas/chart labels currently accept `str`, `Span`, or `Line`, not multi-line `Text`. |
-| Callback lifetimes | Canvas and calendar callbacks are held strongly. Avoid callbacks or bound methods that retain their owning widget, because such cycles may not be collected. Callback exceptions propagate; `Terminal.draw()` can still flush a partially rendered frame. Use `try_draw()` when failed callback buffer edits should be discarded. Python widget state mutations are not rolled back. |
+| Callback lifetimes | Canvas and calendar callbacks are held strongly, and their references are visible to Python's cycle collector. Callback exceptions propagate; `Terminal.draw()` can still flush a partially rendered frame. Use `try_draw()` when failed callback buffer edits should be discarded. Python widget state mutations are not rolled back. |
 | Input and async | `EventStream` and `AsyncTerminal` async methods poll without blocking the event-loop thread; they are not Crossterm's native `event-stream` feature. Use only one event reader at a time, as required by Crossterm. The legacy `poll_event()` and `events()` helpers return key presses only; use `poll_events()`, `read_event()`, `event_stream()`, or `on_event` for all event types. Headless terminals do not read terminal input. |
-| Unicode width | Buffer line sizing handles halfwidth Katakana marks, but `Span.width()`, `Line.width()`, and upstream-backed `TestBackend.with_lines()` can still disagree on some halfwidth marks. |
-| Platform capabilities | Real terminal, mouse, clipboard, keyboard enhancements, ANSI sequences, and pixel dimensions depend on the host terminal and OS. Python-writer `queue()` / `execute()` emit ANSI; they do not provide the Windows legacy-console command fallback. |
-| Static declarations | The newly exposed APIs are included in the stubs and strict mypy checking passes. A full `mypy.stubtest` run is not clean: among other issues it reports PyO3 `__new__`/`__init__` metadata and missing `@final` annotations. Do not treat the stubs as a machine-verified proof of every runtime signature. |
+| Unicode width | `Span.width()`, `Line.width()`, and `Text.width()` retain upstream Unicode string-width semantics; `rendered_width()` measures non-control buffer cells. Auto-sized `Buffer.with_lines()` and `TestBackend.with_lines()` use rendered cells. Direct `Line`/`Text` widget rendering uses cell-aware layout, but built-in widget titles and labels may still use Ratatui's upstream line layout; control characters and actual terminal glyph widths need extra care. |
+| Platform capabilities | Real terminal, mouse, clipboard, keyboard enhancements, ANSI sequences, and pixel dimensions depend on the host terminal and OS. OSC 52 copy commands are requests, not confirmation that a clipboard changed. Python-writer `queue()` / `execute()` emit ANSI; they do not provide the Windows legacy-console command fallback. |
+| Static declarations | Strict mypy, allowlisted `stubtest`, and runtime export/signature checks cover the declarations. The allowlist accounts for PyO3 class and constructor metadata and is not a proof of every type or behavior. |
 
 ### Date and rendering behavior
 
@@ -57,6 +57,17 @@ counts, diffs, or viewport state must persist across draws.
 * Empty layouts produce no areas, and `Line.from_string()` normalizes newlines.
   BarChart's default width/group gap and Table's default highlight spacing now
   follow upstream. Gauge ratios remain clamped for compatibility; NaN is rejected.
+* Auto-sized test backends and their line assertions use buffer cell widths.
+  Unrepresentable dimensions now raise `ValueError` rather than wrapping.
+* `managed_input_modes()` is opt-in and must be nested inside an active terminal.
+  It does not detect modes enabled elsewhere. Terminal and prompt raw-mode
+  ownership is a snapshot of Crossterm's state, not coordination between
+  overlapping contexts. On Unix Crossterm tracks only its own raw-mode calls;
+  module-level `restore()` remains unconditional.
+* Cleanup failures now propagate after successful `run()` and async
+  applications; if an application exception is already active, cleanup failures
+  are reported without replacing it. Retain the terminal object to retry a
+  failed `Terminal.restore()` or `AsyncTerminal.restore()`.
 
 ## Deliberate exclusions and Cargo features
 
@@ -73,15 +84,18 @@ counts, diffs, or viewport state must persist across draws.
 
 ## Verification
 
-* Windows: 45 Rust tests passed; 259 Python tests passed, with 11 PTY-only
-  tests skipped. `cargo clippy --locked --all-targets -- -D warnings` and
-  `cargo fmt --all -- --check` passed.
-* Linux x86-64 under WSL: 270 Python tests passed, including the PTY tests.
-* Strict mypy passed for `python/pytatui`; the new binding regression tests
-  and `app.py` passed Ruff. Full `stubtest` is not clean as described above.
-  Full-repository Ruff still reports pre-existing import-order warnings in
-  `python/pytatui/__init__.py` and `tests/python/test_regressions.py`, plus
-  a `getattr` warning in the latter.
-
-These tests cover representative behavior, not every upstream API, terminal,
-or platform.
+* Windows x86-64: the locked Rust suite passed 45 tests. Installed release
+  wheels passed 400 Python tests on each of Python 3.10, 3.12, and 3.14,
+  including Windows ConPTY tests; 33 POSIX-only tests were skipped per run.
+* Linux x86-64 under WSL, Python 3.12: the installed release wheel passed 422
+  tests, including POSIX PTY tests; 11 Windows-only tests were skipped.
+* `cargo fmt --all -- --check`, locked Clippy with warnings denied, a locked
+  all-targets Rust 1.88 check, full-repository Ruff, strict mypy, allowlisted
+  `stubtest`, and actionlint passed. A wheel built from the generated source
+  distribution passed a Windows headless, Unicode, callback-GC, and import smoke.
+  `ruff format --check .` still reports 15 files in the Windows checkout,
+  including pre-existing formatting differences and mixed line endings.
+* The new hosted workflow has not yet run. macOS, Windows ARM64, Linux ARM64,
+  musl wheels, other terminals, and all possible Unicode/widget combinations
+  remain unverified locally. These results are not a security audit or proof of
+  every upstream API.

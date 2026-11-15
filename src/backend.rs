@@ -27,7 +27,7 @@
 
 use std::io::{self, Stdout};
 
-use pyo3::exceptions::{PyAssertionError, PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAssertionError, PyIndexError, PyValueError};
 use pyo3::prelude::*;
 
 use ratatui::backend::{
@@ -36,41 +36,13 @@ use ratatui::backend::{
 };
 use ratatui::buffer::{Buffer as RBuffer, CellWidth};
 use ratatui::layout::{Rect as RRect, Size as RSize};
-use ratatui::text::Line as RLine;
 
 use crate::buffer::{Buffer, BufferCell};
 use crate::errors::io_err_to_py;
 use crate::layout::{Position, Size};
 use crate::terminal::call_with_frame;
-use crate::text::{Line, Span};
 
 // ─── Conversion helpers ──────────────────────────────────────────────────────
-
-/// Converts a Python `str`, `Line` or list of `Span` into a ratatui line.
-fn line_from_py(obj: &Bound<'_, PyAny>) -> PyResult<RLine<'static>> {
-    if let Ok(text) = obj.extract::<String>() {
-        return Ok(RLine::raw(text));
-    }
-    if let Ok(line) = obj.extract::<Line>() {
-        return Ok(line.to_ratatui());
-    }
-    if let Ok(spans) = obj.extract::<Vec<Span>>() {
-        let spans: Vec<_> = spans.iter().map(Span::to_ratatui).collect();
-        return Ok(RLine::from(spans));
-    }
-    Err(PyTypeError::new_err(
-        "line must be a str, a Line, or a list of Span",
-    ))
-}
-
-/// Converts any Python iterable of `str`/`Line`/`list[Span]` into ratatui lines.
-fn lines_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<RLine<'static>>> {
-    let mut lines = Vec::new();
-    for item in obj.try_iter()? {
-        lines.push(line_from_py(&item?)?);
-    }
-    Ok(lines)
-}
 
 /// Render a buffer as plain, escape-free text (one line per row).
 fn buffer_text(buffer: &RBuffer) -> String {
@@ -159,11 +131,20 @@ impl TestBackend {
     /// Create a `TestBackend` sized from an iterable of lines.
     ///
     /// Each line may be a `str`, a `Line`, or a list of `Span`.
+    /// Sizing and clipping match `Buffer.with_lines`, using ratatui's rendered
+    /// grapheme cell widths rather than `Line.width()`.
+    /// Widths or heights over 65535 raise `ValueError`.
     #[staticmethod]
     pub fn with_lines(lines: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(Self {
-            inner: RTestBackend::with_lines(lines_from_py(lines)?),
-        })
+        let buffer = Buffer::with_lines(lines, None)?.inner;
+        let mut inner = RTestBackend::new(buffer.area.width, buffer.area.height);
+        inner
+            .draw(buffer.content.iter().enumerate().map(|(index, cell)| {
+                let (x, y) = buffer.pos_of(index);
+                (x, y, cell)
+            }))
+            .unwrap_or_else(|never| match never {});
+        Ok(Self { inner })
     }
 
     /// A copy of the backend's screen buffer.
@@ -351,7 +332,7 @@ impl TestBackend {
 
     /// Assert that the screen buffer equals the given lines.
     pub fn assert_buffer_lines(&self, lines: &Bound<'_, PyAny>) -> PyResult<()> {
-        let expected = RBuffer::with_lines(lines_from_py(lines)?);
+        let expected = Buffer::with_lines(lines, None)?.inner;
         assert_buffers_equal(self.inner.buffer(), &expected, "buffer")
             .map_err(PyAssertionError::new_err)
     }
@@ -364,7 +345,7 @@ impl TestBackend {
 
     /// Assert that the scrollback buffer equals the given lines.
     pub fn assert_scrollback_lines(&self, lines: &Bound<'_, PyAny>) -> PyResult<()> {
-        let expected = RBuffer::with_lines(lines_from_py(lines)?);
+        let expected = Buffer::with_lines(lines, None)?.inner;
         assert_buffers_equal(self.inner.scrollback(), &expected, "scrollback")
             .map_err(PyAssertionError::new_err)
     }

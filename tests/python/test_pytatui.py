@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 from datetime import date as _pydate
+from datetime import datetime, timezone
 
 import pytest
 
@@ -460,11 +461,10 @@ class TestCalendarDate:
     def test_today(self) -> None:
         from pytatui import CalendarDate
 
+        before = datetime.now(timezone.utc).date()
         d = CalendarDate.today()
-        today = _pydate.today()
-        assert d.year == today.year
-        assert d.month == today.month
-        assert d.day == today.day
+        after = datetime.now(timezone.utc).date()
+        assert _pydate(d.year, d.month, d.day) in (before, after)
 
     def test_from_ymd_valid(self) -> None:
         from pytatui import CalendarDate

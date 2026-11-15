@@ -1,0 +1,14 @@
+# PyO3 extension classes do not expose the metadata stubtest expects for
+# subclassability and constructor __init__/__new__ signatures. Public names,
+# actual class signatures and defaults are checked by test_hardening_stubs.py.
+pytatui\._pytatui\.[A-Z][A-Za-z0-9_]*
+pytatui\._pytatui\.[A-Z][A-Za-z0-9_]*\.__init__
+pytatui\._pytatui\.[A-Z][A-Za-z0-9_]*\.__new__
+
+# PyO3 adds reflected subtraction slots for these classes which always return
+# NotImplemented for Offset; they are not supported operations.
+pytatui\._pytatui\.(Position|Rect)\.__rsub__
+
+# stubtest cannot infer the extension module's dynamic __all__; its names are
+# compared against the declarations in test_hardening_stubs.py.
+pytatui\._pytatui\.__all__

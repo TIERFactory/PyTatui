@@ -244,6 +244,13 @@ print(rt.Line.from_string("one\ntwo").left_aligned())
 
 Styles also carry an underline colour when the build enables it: `rt.Style().underline_color(rt.Color.red())` and `style.underline_color()` (builder/getter dual-mode).
 
+`Span`, `Line`, and `Text` provide both `width()` (upstream Unicode string
+width) and `rendered_width()` (the cell widths used by buffer writes, excluding
+control characters). For example, `Span("ｶﾞ").width()` is 1 while
+`rendered_width()` is 2. Direct `Line`/`Text` widget layout retains upstream
+spacing for controls; built-in widget titles and labels may still use upstream
+line layout. Actual glyph widths also depend on the terminal.
+
 ### 4.4 Standard widgets
 
 ```python
@@ -392,17 +399,28 @@ for event in term.poll_events(timeout_ms=50):
             x, y = mouse.column, mouse.row
 ```
 
-Enabling input modes (commands are written to stdout when `.execute()` is called — safe only while the terminal is active):
+Enable input modes inside an active terminal. The guard undoes its own commands
+in reverse order, including when the application raises:
 
 ```python
-rt.EnableMouseCapture().execute()
-rt.EnableBracketedPaste().execute()
-rt.EnableFocusChange().execute()
-rt.PushKeyboardEnhancementFlags(rt.KeyboardEnhancementFlags.disambiguate_escape_codes()).execute()
-# … later
-rt.PopKeyboardEnhancementFlags().execute()
-rt.DisableMouseCapture().execute()
+with rt.Terminal() as term, rt.managed_input_modes(mouse=True, bracketed_paste=True):
+    events = term.poll_events(100)
 ```
+
+`focus=True` and `keyboard_flags=...` are also available. The guard cannot
+detect pre-existing modes or track separately executed commands; do not
+overlap guards or manual commands for the same mode. If a write fails, actual
+terminal mode state may be uncertain even after cleanup is attempted.
+
+`Terminal` preserves raw mode that Crossterm already reports as enabled. On
+Unix that query only tracks Crossterm's own calls. Do not overlap independently
+managed terminal contexts; module-level `restore()` unconditionally disables
+raw mode.
+
+If cleanup fails, `Terminal.restore()` and `AsyncTerminal.restore()` can be
+retried on the same object. A cleanup failure is raised after a successful
+application; when an application exception is already active, it remains
+primary and the cleanup failure is reported to stderr.
 
 `rt.EventStream()` supports both `stream.next_event(timeout_ms)` / `next(stream)`
 and `async for event in stream`. Do not read terminal events concurrently from
@@ -429,6 +447,11 @@ commands = [
 print([type(c).__name__ for c in commands])
 ```
 
+`CopyToClipboard` emits an OSC 52 request; terminals and multiplexers may
+ignore it or require configuration. A successful write does not confirm that
+the clipboard changed. This is not a native OS clipboard-read API. Terminal
+paste events are available separately when supported.
+
 Module-level functions (all real actions — call only with a terminal):
 
 ```python
@@ -444,9 +467,8 @@ Terminal instance methods: `term.size()`, `term.area()`, `term.resize(rt.Rect(..
 ```python
 with rt.Terminal(inline_height=6) as term:   # draws in a 6-line block, keeps scrollback
     term.draw(ui)
+    term.insert_before(3, lambda buffer: buffer.set_string(0, 0, "above the app"))
     event = term.poll_event(100)
-
-term.insert_before(3, lambda buffer: buffer.set_string(0, 0, "above the app"))  # only inline viewports
 ```
 
 Explicit viewport control: `rt.Terminal.with_options(rt.TerminalOptions(rt.Viewport.Inline(6)))`, `rt.Viewport.Fixed(rt.Rect(0, 0, 80, 10))`, `rt.Viewport.Fullscreen`.
@@ -1470,6 +1492,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `into_right_aligned_line(self) -> Line` — Convert this span into a right-aligned `Line`.
 - `patch_style(self, style: Style) -> Span` — Patch this span's style with `style`, overriding only the fields `style` sets.
 - `@staticmethod` `raw(content: str) -> Span` — Create a span with the default (unstyled) style.
+- `rendered_width(self) -> int` — Measure non-control graphemes using Ratatui's buffer cell widths.
 - `reset_style(self) -> Span` — Reset this span's style — equivalent to `patch_style(Style.reset())`.
 - `@property` `style(self) -> Style | None`
 - `styled(self, style: Style) -> Span`
@@ -1489,6 +1512,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `patch_style(self, style: Style) -> Line` — Patch this line's style with `style`, overriding only the fields `style` sets.
 - `push_span(self, span: Span) -> None`
 - `@staticmethod` `raw(content: str) -> Line` — Create a line from raw content with the default style.
+- `rendered_width(self) -> int` — Sum non-control grapheme cell widths across spans.
 - `reset_style(self) -> Line` — Reset this line's style — equivalent to `patch_style(Style.reset())`.
 - `right_aligned(self) -> Line`
 - `@property` `spans(self) -> list[Span]`
@@ -1511,6 +1535,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `push_span(self, span: Span) -> None` — Append `span` to the last line, creating a line when the text is empty.
 - `push_str(self, s: str) -> None`
 - `@staticmethod` `raw(content: str) -> Text` — Create text from raw content, splitting it into lines.
+- `rendered_width(self) -> int` — Maximum non-control grapheme cell width among its lines.
 - `reset_style(self) -> Text` — Reset this text's style — equivalent to `patch_style(Style.reset())`.
 - `right_aligned(self) -> Text`
 - `style(self, style: Style) -> Text` — Replace this text's style, discarding any previous style.
@@ -1793,7 +1818,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `@staticmethod` `from_string(s: str) -> Paragraph`
 - `left_aligned(self) -> Paragraph`
 - `line_count(self, width: int) -> int` — Number of lines needed to render the paragraph in `width` columns.
-- `line_width(self) -> int` — Shortest line width needed to avoid any word being wrapped or truncated.
+- `line_width(self) -> int` — Upstream Unicode string width; it can underestimate the cells needed to render some text. For buffer sizing, measure the underlying `Text.rendered_width()`.
 - `right_aligned(self) -> Paragraph`
 - `scroll(self, y: int = ..., x: int = ...) -> Paragraph`
 - `style(self, style: Style) -> Paragraph`

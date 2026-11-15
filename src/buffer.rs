@@ -24,7 +24,7 @@ use ratatui::text::Line as RLine;
 
 use crate::layout::Rect;
 use crate::style::{Color, Modifier, Style};
-use crate::text::{Line, Span};
+use crate::text::{Line, Span, rendered_line_width};
 
 // ─── Conversion helpers (Rust-only, not exposed to Python) ────────────────────
 
@@ -479,10 +479,15 @@ impl Buffer {
     ///
     /// Two call forms are supported:
     ///
-    /// - `Buffer.with_lines(lines)` — the area is computed from the rendered
-    ///   terminal widths of the lines.
+    /// - `Buffer.with_lines(lines)` — the area is computed from ratatui's
+    ///   per-grapheme cell widths, excluding control characters.
     /// - `Buffer.with_lines(area, lines)` — the lines are laid out from the top
     ///   left of `area`, truncated to its width and height.
+    ///
+    /// These cell widths may differ from `Span.width()` and `Line.width()`,
+    /// which report Unicode string widths. Ratatui widget layout and actual
+    /// terminal rendering may differ from these buffer-write measurements.
+    /// Auto-sized widths or heights over 65535 raise `ValueError`.
     #[staticmethod]
     #[pyo3(signature = (first, second=None))]
     pub fn with_lines(
@@ -508,15 +513,7 @@ impl Buffer {
         let area = match area {
             Some(area) => area,
             None => {
-                let width = lines
-                    .iter()
-                    .map(|line| {
-                        line.styled_graphemes(ratatui::style::Style::default())
-                            .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
-                            .sum::<usize>()
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let width = lines.iter().map(rendered_line_width).max().unwrap_or(0);
                 let width = u16::try_from(width)
                     .map_err(|_| PyValueError::new_err("line is too wide for a buffer"))?;
                 let height = u16::try_from(lines.len())

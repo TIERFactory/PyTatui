@@ -22,11 +22,14 @@ pitfalls table and an API reference. Runnable examples live in `examples/`
 
 ## Installation
 
+Once a release is published to PyPI:
+
 ```bash
 pip install pytatui
 ```
 
-Building from source requires Rust 1.88 or newer and maturin:
+To install the current source, use Rust 1.88 or newer and maturin in a virtual
+environment:
 
 ```bash
 pip install maturin
@@ -89,6 +92,10 @@ with Terminal() as term:
 Quitting is always explicit — `run_app` stops when `on_key` returns `True`,
 and manual loops break on whatever key they choose.
 
+For mouse, paste, and focus input, use `managed_input_modes()` inside an
+active terminal and read `term.poll_events()`; the guard disables its enabled
+modes on exit. See [Docs.md](Docs.md) for cleanup and ownership requirements.
+
 ## API
 
 The public API is exported from the top-level package:
@@ -149,7 +156,17 @@ cargo fmt --all -- --check
 ruff check . && ruff format --check .
 ```
 
+The repository-wide Ruff formatter check currently reports existing formatting
+differences; Ruff lint is enforced in CI.
+
 See [CONTRIBUTING.md](https://github.com/TIERFactory/PyTatui/blob/main/CONTRIBUTING.md) for details.
+
+## Releases
+
+The release workflow publishes only a pushed tag matching the project version,
+after all required checks pass. Duplicate PyPI artifacts fail the upload. If an
+upload is partial, verify the existing files' hashes against the original
+artifacts before retrying the missing files, or use a new version.
 
 ## Acknowledgements
 * Special thanks to the [Ratatui](https://github.com/ratatui/ratatui) project and designer Pavel Fomchenkov for the Ratatui logo.

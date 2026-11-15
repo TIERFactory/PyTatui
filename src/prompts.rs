@@ -54,6 +54,7 @@ use crossterm::event::{self, Event, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    is_raw_mode_enabled,
 };
 use pyo3::exceptions::PyRuntimeError;
 use ratatui::Terminal as RTerminal;
@@ -555,41 +556,60 @@ impl PasswordPrompt {
 // ── Blocking helpers ──────────────────────────────────────────────────────────
 
 struct PromptTerminalGuard {
-    raw: bool,
+    owns_raw_mode: bool,
     alternate: bool,
 }
 
 impl PromptTerminalGuard {
     fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        let guard = Self {
-            raw: true,
+        let owns_raw_mode = !is_raw_mode_enabled()?;
+        if owns_raw_mode {
+            enable_raw_mode()?;
+        }
+        let mut guard = Self {
+            owns_raw_mode,
             alternate: true,
         };
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+            return finish_cleanup(Err(err), guard.restore(), "setup rollback");
+        }
         Ok(guard)
     }
 
     fn restore(&mut self) -> io::Result<()> {
-        let mut first_error = None;
-        if self.raw {
-            match disable_raw_mode() {
-                Ok(()) => self.raw = false,
-                Err(err) => first_error = Some(err),
-            }
-        }
+        let mut errors = Vec::new();
         if self.alternate {
             match execute!(io::stdout(), LeaveAlternateScreen) {
                 Ok(()) => self.alternate = false,
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                }
+                Err(err) => errors.push(format!("leave alternate screen: {err}")),
             }
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
+        if self.owns_raw_mode {
+            match disable_raw_mode() {
+                Ok(()) => self.owns_raw_mode = false,
+                Err(err) => errors.push(format!("disable raw mode: {err}")),
+            }
         }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
+    }
+}
+
+fn finish_cleanup<T>(
+    result: io::Result<T>,
+    cleanup: io::Result<()>,
+    action: &str,
+) -> io::Result<T> {
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(err), Ok(())) | (Ok(_), Err(err)) => Err(err),
+        (Err(err), Err(cleanup)) => Err(io::Error::new(
+            err.kind(),
+            format!("{err}; terminal {action} failed: {cleanup}"),
+        )),
     }
 }
 
@@ -603,15 +623,14 @@ impl Drop for PromptTerminalGuard {
 fn run_blocking(label: &str, style: TextRenderStyle) -> io::Result<Option<String>> {
     let mut guard = PromptTerminalGuard::enter()?;
 
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = RTerminal::new(backend)?;
-
-    let mut state = TextState::new("");
-    state.focus();
-    let prompt = TextPrompt::new(label, Some(style));
-    let owned_label = prompt.label.clone();
-
     let result: io::Result<Option<String>> = (|| {
+        let backend = CrosstermBackend::new(io::stdout());
+        let mut terminal = RTerminal::new(backend)?;
+        let mut state = TextState::new("");
+        state.focus();
+        let prompt = TextPrompt::new(label, Some(style));
+        let owned_label = prompt.label.clone();
+
         loop {
             terminal.draw(|frame| {
                 let area = frame.area();
@@ -655,12 +674,7 @@ fn run_blocking(label: &str, style: TextRenderStyle) -> io::Result<Option<String
         }
     })();
 
-    drop(terminal);
-    let cleanup = guard.restore();
-    match result {
-        Err(err) => Err(err),
-        Ok(value) => cleanup.map(|()| value),
-    }
+    finish_cleanup(result, guard.restore(), "cleanup")
 }
 
 /// Run a blocking text prompt and return the user's input.
@@ -668,6 +682,9 @@ fn run_blocking(label: &str, style: TextRenderStyle) -> io::Result<Option<String
 /// Opens a minimal full-screen TUI, collects a line of text, then restores
 /// the terminal.  Returns the entered string, or `None` if the user aborted
 /// with Esc or Ctrl+C.
+///
+/// Crossterm raw mode already enabled on entry is left enabled. This snapshot
+/// does not coordinate overlapping or out-of-order terminal contexts.
 ///
 /// ```python
 /// from pytatui import prompt_text

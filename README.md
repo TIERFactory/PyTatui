@@ -58,6 +58,19 @@ python examples/hello_world.py
 python examples/dashboard.py
 ```
 
+### Testing without a terminal
+
+`TestBackend.draw()` accepts the same frame callback as `Terminal.draw()` and
+renders a complete frame into memory:
+
+```python
+from pytatui import Paragraph, TestBackend
+
+backend = TestBackend(10, 1)
+backend.draw(lambda frame: frame.render_widget(Paragraph.from_string("hello"), frame.area))
+backend.assert_buffer_lines(["hello     "])
+```
+
 ## Patterns
 
 `term.draw` takes a callback that receives the frame. Snapshot loop state

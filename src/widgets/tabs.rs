@@ -30,7 +30,7 @@ pub struct Tabs {
 }
 
 impl Tabs {
-    pub(crate) fn to_ratatui(&self) -> RTabs<'static> {
+    pub(crate) fn to_ratatui(&self) -> RTabs<'_> {
         let titles: Vec<ratatui::text::Line<'static>> = self
             .titles
             .iter()

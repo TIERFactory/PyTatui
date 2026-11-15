@@ -30,7 +30,7 @@ use ratatui::{
         canvas::{
             Canvas as RCanvas, Circle as RCircle, Context as RContext, FilledLine as RFilledLine,
             Line as RShapeLine, Map as RMap, MapResolution as RMapResolution,
-            Painter as RShapePainter, Points as RPoints, Rectangle as RRectangle,
+            Painter as RShapePainter, Points as RPoints, Rectangle as RRectangle, Shape as RShape,
         },
     },
 };
@@ -183,12 +183,24 @@ enum Op {
     },
 }
 
+struct PaintPoint {
+    x: usize,
+    y: usize,
+    color: RColor,
+}
+
+impl RShape for PaintPoint {
+    fn draw(&self, painter: &mut RShapePainter<'_, '_>) {
+        painter.paint(self.x, self.y, self.color);
+    }
+}
+
 /// Replay recorded operations onto the upstream canvas context, in order.
 fn replay_ops(ctx: &mut RContext<'_>, ops: Vec<Op>) {
     for op in ops {
         match op {
             Op::Draw(shape) => draw_shape(ctx, &shape),
-            Op::Paint { x, y, color } => RShapePainter::from(&mut *ctx).paint(x, y, color),
+            Op::Paint { x, y, color } => ctx.draw(&PaintPoint { x, y, color }),
             Op::Layer => ctx.layer(),
             Op::Marker(marker) => ctx.marker(marker),
             Op::Print { x, y, text, style } => {
@@ -219,13 +231,17 @@ fn marker_resolution(marker: RMarker, width: u16, height: u16) -> (f64, f64) {
 /// The recording back-end shared by [`Painter`] and [`Context`].
 #[derive(Clone, Debug)]
 struct Recorder {
-    ops: Arc<Mutex<Vec<Op>>>,
+    state: Arc<Mutex<RecorderState>>,
     width: u16,
     height: u16,
     x_bounds: [f64; 2],
     y_bounds: [f64; 2],
+}
+
+#[derive(Debug)]
+struct RecorderState {
+    ops: Vec<Op>,
     marker: RMarker,
-    resolution: (f64, f64),
 }
 
 impl Recorder {
@@ -237,13 +253,14 @@ impl Recorder {
         marker: RMarker,
     ) -> Self {
         Self {
-            ops: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(RecorderState {
+                ops: Vec::new(),
+                marker,
+            })),
             width,
             height,
             x_bounds,
             y_bounds,
-            marker,
-            resolution: marker_resolution(marker, width, height),
         }
     }
 
@@ -263,19 +280,19 @@ impl Recorder {
         )
     }
 
-    fn lock_ops(&self) -> MutexGuard<'_, Vec<Op>> {
-        match self.ops.lock() {
+    fn lock_state(&self) -> MutexGuard<'_, RecorderState> {
+        match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
 
     fn push(&self, op: Op) {
-        self.lock_ops().push(op);
+        self.lock_state().ops.push(op);
     }
 
     fn take(&self) -> Vec<Op> {
-        std::mem::take(&mut *self.lock_ops())
+        std::mem::take(&mut self.lock_state().ops)
     }
 
     /// Convert canvas coordinates to grid coordinates (upstream `Painter::get_point`).
@@ -290,15 +307,16 @@ impl Recorder {
         if width <= 0.0 || height <= 0.0 {
             return None;
         }
-        let grid_x = ((x - left) * (self.resolution.0 - 1.0) / width).round() as usize;
-        let grid_y = ((top - y) * (self.resolution.1 - 1.0) / height).round() as usize;
+        let resolution = marker_resolution(self.lock_state().marker, self.width, self.height);
+        let grid_x = ((x - left) * (resolution.0 - 1.0) / width).round() as usize;
+        let grid_y = ((top - y) * (resolution.1 - 1.0) / height).round() as usize;
         Some((grid_x, grid_y))
     }
 
-    fn set_marker(&mut self, marker: RMarker) {
-        self.marker = marker;
-        self.resolution = marker_resolution(marker, self.width, self.height);
-        self.push(Op::Marker(marker));
+    fn set_marker(&self, marker: RMarker) {
+        let mut state = self.lock_state();
+        state.marker = marker;
+        state.ops.push(Op::Marker(marker));
     }
 }
 
@@ -866,7 +884,9 @@ impl Painter {
     fn __repr__(&self) -> String {
         format!(
             "Painter(width={}, height={}, marker={:?})",
-            self.recorder.width, self.recorder.height, self.recorder.marker
+            self.recorder.width,
+            self.recorder.height,
+            self.recorder.lock_state().marker
         )
     }
 }
@@ -954,7 +974,9 @@ impl Context {
     fn __repr__(&self) -> String {
         format!(
             "Context(width={}, height={}, marker={:?})",
-            self.recorder.width, self.recorder.height, self.recorder.marker
+            self.recorder.width,
+            self.recorder.height,
+            self.recorder.lock_state().marker
         )
     }
 }
@@ -976,6 +998,8 @@ impl Context {
 pub struct Canvas {
     width: u16,
     height: u16,
+    bounds_x: Option<[f64; 2]>,
+    bounds_y: Option<[f64; 2]>,
     shapes: Vec<Shape>,
     block: Option<Block>,
     background_color: RColor,
@@ -990,6 +1014,8 @@ impl Clone for Canvas {
         Self {
             width: self.width,
             height: self.height,
+            bounds_x: self.bounds_x,
+            bounds_y: self.bounds_y,
             shapes: self.shapes.clone(),
             block: self.block.clone(),
             background_color: self.background_color,
@@ -1007,6 +1033,8 @@ impl Default for Canvas {
         Self {
             width: 0,
             height: 0,
+            bounds_x: None,
+            bounds_y: None,
             shapes: Vec::new(),
             block: None,
             background_color: RColor::Reset,
@@ -1017,12 +1045,13 @@ impl Default for Canvas {
 }
 
 impl Canvas {
-    fn x_bounds(&self) -> [f64; 2] {
-        [0.0, f64::from(self.width.max(1))]
+    fn effective_x_bounds(&self) -> [f64; 2] {
+        self.bounds_x.unwrap_or([0.0, f64::from(self.width.max(1))])
     }
 
-    fn y_bounds(&self) -> [f64; 2] {
-        [0.0, f64::from(self.height.max(1))]
+    fn effective_y_bounds(&self) -> [f64; 2] {
+        self.bounds_y
+            .unwrap_or([0.0, f64::from(self.height.max(1))])
     }
 
     pub(crate) fn render_raw(&self, frame: &mut RFrame<'_>, area: Rect) -> PyResult<()> {
@@ -1045,8 +1074,8 @@ fn render_canvas(canvas: &Canvas, area: Rect, buf: &mut Buffer) -> PyResult<()> 
 
     let error: RefCell<Option<PyErr>> = RefCell::new(None);
     RCanvas::default()
-        .x_bounds(canvas.x_bounds())
-        .y_bounds(canvas.y_bounds())
+        .x_bounds(canvas.effective_x_bounds())
+        .y_bounds(canvas.effective_y_bounds())
         .background_color(canvas.background_color)
         .marker(canvas.marker)
         .paint(|ctx| {
@@ -1058,8 +1087,8 @@ fn render_canvas(canvas: &Canvas, area: Rect, buf: &mut Buffer) -> PyResult<()> 
                     callable,
                     ctx,
                     canvas_area,
-                    canvas.x_bounds(),
-                    canvas.y_bounds(),
+                    canvas.effective_x_bounds(),
+                    canvas.effective_y_bounds(),
                     canvas.marker,
                 );
                 if let Err(callback_error) = result {
@@ -1121,6 +1150,20 @@ impl Canvas {
     pub fn block(&self, block: Block) -> Self {
         let mut next = self.clone();
         next.block = Some(block);
+        next
+    }
+
+    /// Set the horizontal range in canvas coordinates.
+    pub fn x_bounds(&self, bounds: [f64; 2]) -> Self {
+        let mut next = self.clone();
+        next.bounds_x = Some(bounds);
+        next
+    }
+
+    /// Set the vertical range in canvas coordinates.
+    pub fn y_bounds(&self, bounds: [f64; 2]) -> Self {
+        let mut next = self.clone();
+        next.bounds_y = Some(bounds);
         next
     }
 
@@ -1350,6 +1393,16 @@ mod tests {
             lines.iter().any(|line| line.chars().any(|ch| ch != ' ')),
             "expected painted cells, got {lines:?}"
         );
+    }
+
+    #[test]
+    fn renders_with_custom_negative_bounds() {
+        let mut canvas = Canvas::new(10, 10)
+            .x_bounds([-10.0, 0.0])
+            .y_bounds([-10.0, 0.0]);
+        canvas.draw_point(-5.0, -5.0);
+        let lines = render_lines(&canvas, 10, 10);
+        assert!(lines.iter().any(|line| line.chars().any(|ch| ch != ' ')));
     }
 
     #[test]

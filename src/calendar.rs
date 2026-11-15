@@ -232,7 +232,7 @@ pub struct Monthly {
 
 impl Monthly {
     /// Build the underlying ratatui `Monthly` widget.
-    pub(crate) fn to_ratatui(&self) -> RMonthly<'static, REventStore> {
+    pub(crate) fn to_ratatui(&self) -> RMonthly<'_, REventStore> {
         let mut w = RMonthly::new(self.display_date.inner, self.events.inner.clone());
 
         if let Some(ref s) = self.default_style {

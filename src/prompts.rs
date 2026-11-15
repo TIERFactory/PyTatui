@@ -257,11 +257,8 @@ impl TextState {
 
     fn __repr__(&self) -> String {
         format!(
-            "TextState(value={:?}, cursor={}, focused={}, status={:?})",
-            self.value(),
-            self.cursor,
-            self.focused,
-            self.status,
+            "TextState(value=<redacted>, cursor={}, focused={}, status={:?})",
+            self.cursor, self.focused, self.status,
         )
     }
 }
@@ -557,52 +554,91 @@ impl PasswordPrompt {
 
 // ── Blocking helpers ──────────────────────────────────────────────────────────
 
-/// Run the blocking prompt event loop.
-fn run_blocking(label: &str, style: TextRenderStyle) -> PyResult<Option<String>> {
-    enable_raw_mode().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    execute!(io::stdout(), EnterAlternateScreen)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+struct PromptTerminalGuard {
+    raw: bool,
+    alternate: bool,
+}
+
+impl PromptTerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let guard = Self {
+            raw: true,
+            alternate: true,
+        };
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(guard)
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let mut first_error = None;
+        if self.raw {
+            match disable_raw_mode() {
+                Ok(()) => self.raw = false,
+                Err(err) => first_error = Some(err),
+            }
+        }
+        if self.alternate {
+            match execute!(io::stdout(), LeaveAlternateScreen) {
+                Ok(()) => self.alternate = false,
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PromptTerminalGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// Run the blocking prompt event loop without holding the Python interpreter lock.
+fn run_blocking(label: &str, style: TextRenderStyle) -> io::Result<Option<String>> {
+    let mut guard = PromptTerminalGuard::enter()?;
 
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal =
-        RTerminal::new(backend).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let mut terminal = RTerminal::new(backend)?;
 
     let mut state = TextState::new("");
     state.focus();
     let prompt = TextPrompt::new(label, Some(style));
     let owned_label = prompt.label.clone();
 
-    let result: PyResult<Option<String>> = (|| {
+    let result: io::Result<Option<String>> = (|| {
         loop {
-            terminal
-                .draw(|frame| {
-                    let area = frame.area();
-                    // Center the prompt in a three-row vertical layout.
-                    let rows = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([
-                            Constraint::Percentage(45),
-                            Constraint::Length(3),
-                            Constraint::Min(0),
-                        ])
-                        .split(area);
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .title_top(format!(" {} ", owned_label));
-                    let inner = block.inner(rows[1]);
-                    frame.render_widget(block, rows[1]);
-                    prompt.render_raw(frame, inner, &state);
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            terminal.draw(|frame| {
+                let area = frame.area();
+                // Center the prompt in a three-row vertical layout.
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Percentage(45),
+                        Constraint::Length(3),
+                        Constraint::Min(0),
+                    ])
+                    .split(area);
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title_top(format!(" {} ", owned_label));
+                let inner = block.inner(rows[1]);
+                frame.render_widget(block, rows[1]);
+                prompt.render_raw(frame, inner, &state);
+            })?;
 
-            if event::poll(std::time::Duration::from_millis(50))
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                && let Ok(Event::Key(KeyEvent {
+            if event::poll(std::time::Duration::from_millis(50))?
+                && let Event::Key(KeyEvent {
                     code,
                     modifiers,
                     kind: KeyEventKind::Press,
                     ..
-                })) = event::read()
+                }) = event::read()?
             {
                 let code_str = key_code_str(&code);
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
@@ -619,9 +655,12 @@ fn run_blocking(label: &str, style: TextRenderStyle) -> PyResult<Option<String>>
         }
     })();
 
-    let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    result
+    drop(terminal);
+    let cleanup = guard.restore();
+    match result {
+        Err(err) => Err(err),
+        Ok(value) => cleanup.map(|()| value),
+    }
 }
 
 /// Run a blocking text prompt and return the user's input.
@@ -638,8 +677,9 @@ fn run_blocking(label: &str, style: TextRenderStyle) -> PyResult<Option<String>>
 ///     print(f"Hello, {name}!")
 /// ```
 #[pyfunction]
-pub fn prompt_text(label: &str) -> PyResult<Option<String>> {
-    run_blocking(label, TextRenderStyle::Normal)
+pub fn prompt_text(py: Python<'_>, label: &str) -> PyResult<Option<String>> {
+    py.detach(|| run_blocking(label, TextRenderStyle::Normal))
+        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
 }
 
 /// Run a blocking password prompt and return the user's input.
@@ -653,8 +693,9 @@ pub fn prompt_text(label: &str) -> PyResult<Option<String>> {
 /// token = prompt_password("API token: ")
 /// ```
 #[pyfunction]
-pub fn prompt_password(label: &str) -> PyResult<Option<String>> {
-    run_blocking(label, TextRenderStyle::Password)
+pub fn prompt_password(py: Python<'_>, label: &str) -> PyResult<Option<String>> {
+    py.detach(|| run_blocking(label, TextRenderStyle::Password))
+        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
 }
 
 // ── Module registration ───────────────────────────────────────────────────────

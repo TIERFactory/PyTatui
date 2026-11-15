@@ -20,13 +20,11 @@
 // clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
 #![allow(clippy::clone_on_copy)]
 
-use std::sync::{Mutex, OnceLock};
-
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use ratatui::widgets::{
-    Borders as RBorders, CellEffect as _, Dimmed as RDimmed, Padding as RPadding,
-    Shadow as RShadow, TitlePosition as RTitlePosition,
+    Borders as RBorders, CellEffect, Dimmed as RDimmed, Padding as RPadding, Shadow as RShadow,
+    TitlePosition as RTitlePosition,
 };
 
 use crate::buffer::Buffer;
@@ -487,7 +485,7 @@ impl Shadow {
     /// A shadow filled with `symbol` in every covered cell.
     #[staticmethod]
     pub fn symbol(symbol: &str) -> Self {
-        Self::from_inner(RShadow::symbol(intern_symbol(symbol)))
+        Self::from_inner(RShadow::custom(OwnedShadowSymbol(symbol.to_owned())))
     }
 
     /// A shadow using a cell effect; only [`Dimmed`] is supported because
@@ -519,24 +517,22 @@ impl Shadow {
     }
 }
 
-/// Intern a shadow symbol so it can be used as the `&'static str` required by
-/// upstream `Shadow::symbol`.
-///
-/// Distinct symbols are leaked once; repeated calls reuse the cached string.
-fn intern_symbol(symbol: &str) -> &'static str {
-    static CACHE: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for cached in guard.iter().copied() {
-        if cached == symbol {
-            return cached;
+#[derive(Debug)]
+struct OwnedShadowSymbol(String);
+
+impl CellEffect for OwnedShadowSymbol {
+    fn apply(
+        &self,
+        shadow_area: ratatui::layout::Rect,
+        base_area: ratatui::layout::Rect,
+        buffer: &mut ratatui::buffer::Buffer,
+    ) {
+        for position in shadow_area.intersection(buffer.area).positions() {
+            if !base_area.contains(position) {
+                buffer[position].set_symbol(&self.0);
+            }
         }
     }
-    let leaked: &'static str = Box::leak(symbol.to_string().into_boxed_str());
-    guard.push(leaked);
-    leaked
 }
 
 // ─── Registration ────────────────────────────────────────────────────────────
@@ -550,4 +546,24 @@ pub fn register_block_extra(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResul
     m.add_class::<Dimmed>()?;
     m.add_function(wrap_pyfunction!(dimmed, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{buffer::Buffer as RBuffer, layout::Rect as RRect, widgets::Widget};
+
+    #[test]
+    fn owned_shadow_symbol_matches_upstream() {
+        let area = RRect::new(1, 1, 3, 2);
+        let mut actual = RBuffer::empty(RRect::new(0, 0, 7, 5));
+        let mut expected = actual.clone();
+        let shadow = {
+            let symbol = String::from("+");
+            Shadow::symbol(&symbol)
+        };
+        (&shadow.inner).render(area, &mut actual);
+        (&RShadow::symbol("+")).render(area, &mut expected);
+        assert_eq!(actual, expected);
+    }
 }

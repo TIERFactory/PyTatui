@@ -56,8 +56,9 @@ use crate::widgets::{
 /// `code` is the key name: a printable character (`"a"`, `"Z"`, `"5"`),
 /// or one of `Enter`, `Esc`, `Backspace`, `Delete`, `Tab`, `BackTab`,
 /// `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`,
-/// `Insert`, `F1`–`F12`, `Null`, `Unknown`. The `ctrl`/`alt`/`shift`
-/// flags report held modifiers.
+/// `Insert`, `F1`–`F12` or `Null`. Extended keys use their Rust variant name.
+/// The `key_code` and `modifiers` properties preserve the complete event;
+/// `ctrl`/`alt`/`shift` are convenience flags.
 ///
 /// `kind` is `"press"`, `"repeat"` or `"release"` and `state` carries the
 /// kitty keyboard-protocol state flags.
@@ -89,6 +90,8 @@ pub struct PyKeyEvent {
     pub kind: String,
     /// Extra kitty keyboard-protocol state (see the `state` property).
     pub(crate) state: CtKeyEventState,
+    raw_code: CtKeyCode,
+    modifiers: KeyModifiers,
 }
 
 /// Stable snake_case name for a crossterm key-event kind.
@@ -130,7 +133,7 @@ pub(crate) fn key_code_str(kc: &CtKeyCode) -> String {
         CtKeyCode::Insert => "Insert".into(),
         CtKeyCode::F(n) => format!("F{n}"),
         CtKeyCode::Null => "Null".into(),
-        _ => "Unknown".into(),
+        _ => format!("{kc:?}"),
     }
 }
 
@@ -144,6 +147,8 @@ impl PyKeyEvent {
             shift: key.modifiers.contains(KeyModifiers::SHIFT),
             kind: key_kind_str(key.kind),
             state: key.state,
+            raw_code: key.code,
+            modifiers: key.modifiers,
         }
     }
 }
@@ -213,6 +218,22 @@ impl PyKeyEvent {
     #[getter]
     pub fn state(&self) -> PyKeyEventState {
         PyKeyEventState { inner: self.state }
+    }
+
+    /// The complete Crossterm key code, including media and modifier keys.
+    #[getter]
+    pub fn key_code(&self) -> PyKeyCode {
+        PyKeyCode {
+            inner: self.raw_code,
+        }
+    }
+
+    /// All modifier flags, including Super, Hyper and Meta.
+    #[getter]
+    pub fn modifiers(&self) -> PyKeyModifiers {
+        PyKeyModifiers {
+            inner: self.modifiers,
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -445,16 +466,16 @@ impl CompletedFrame {
 /// ```
 #[pyclass(module = "pytatui", unsendable)]
 pub struct Frame {
-    ptr: *mut RFrame<'static>,
+    ptr: std::sync::Arc<std::sync::atomic::AtomicPtr<RFrame<'static>>>,
 }
 
-// The pointer always refers to the frame ratatui lends us for the duration
-// of the `draw` closure, and is never used outside it.
-unsafe impl Send for Frame {}
-
 impl Frame {
-    fn get(&mut self) -> &mut RFrame<'static> {
-        unsafe { &mut *self.ptr }
+    fn get(&mut self) -> PyResult<&mut RFrame<'static>> {
+        let ptr = self.ptr.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return Err(PyRuntimeError::new_err("Frame is no longer active"));
+        }
+        Ok(unsafe { &mut *ptr })
     }
 }
 
@@ -465,37 +486,49 @@ fn py_frame(frame: &mut RFrame<'_>) -> Frame {
     // The pointer is widened to 'static so it fits the holder type; the holder
     // never outlives the draw/insert callback it was created in.
     Frame {
-        ptr: frame as *mut RFrame<'_> as *mut RFrame<'static>,
+        ptr: std::sync::Arc::new(std::sync::atomic::AtomicPtr::new(
+            frame as *mut RFrame<'_> as *mut RFrame<'static>,
+        )),
     }
+}
+
+pub(crate) fn call_with_frame(callback: &Bound<'_, PyAny>, frame: &mut RFrame<'_>) -> PyResult<()> {
+    let wrapped = py_frame(frame);
+    let ptr = wrapped.ptr.clone();
+    Python::attach(|py| {
+        let result = Py::new(py, wrapped).and_then(|obj| callback.call1((obj,)).map(|_| ()));
+        ptr.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        result
+    })
 }
 
 #[pymethods]
 impl Frame {
     /// The full terminal area available for this frame.
     #[getter]
-    pub fn area(&mut self) -> Rect {
-        Rect {
-            inner: self.get().area(),
-        }
+    pub fn area(&mut self) -> PyResult<Rect> {
+        Ok(Rect {
+            inner: self.get()?.area(),
+        })
     }
 
     /// The full terminal area available for this frame.
     ///
     /// Upstream deprecated alias of `area`; kept for API parity.
-    pub fn size(&mut self) -> Rect {
-        Rect {
-            inner: self.get().area(),
-        }
+    pub fn size(&mut self) -> PyResult<Rect> {
+        Ok(Rect {
+            inner: self.get()?.area(),
+        })
     }
 
     /// The frame count: how many frames have been rendered before this one.
-    pub fn count(&mut self) -> usize {
-        self.get().count()
+    pub fn count(&mut self) -> PyResult<usize> {
+        Ok(self.get()?.count())
     }
 
     /// Render a widget into the given area.
     pub fn render_widget(&mut self, widget: &Bound<'_, PyAny>, area: &Rect) -> PyResult<()> {
-        let frame = self.get();
+        let frame = self.get()?;
         let a = area.inner;
 
         macro_rules! try_render {
@@ -550,7 +583,7 @@ impl Frame {
         area: &Rect,
         state: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let frame = self.get();
+        let frame = self.get()?;
         let a = area.inner;
 
         if let Ok(w) = widget.extract::<PyRef<'_, List>>() {
@@ -588,15 +621,17 @@ impl Frame {
     }
 
     /// After this frame, show the cursor at `position`.
-    pub fn set_cursor_position(&mut self, position: &Position) {
-        self.get().set_cursor_position(position.inner);
+    pub fn set_cursor_position(&mut self, position: &Position) -> PyResult<()> {
+        self.get()?.set_cursor_position(position.inner);
+        Ok(())
     }
 
     /// After this frame, show the cursor at `(x, y)`.
     ///
     /// Upstream deprecated alias of `set_cursor_position`; kept for parity.
-    pub fn set_cursor(&mut self, x: u16, y: u16) {
-        self.get().set_cursor_position(RPosition { x, y });
+    pub fn set_cursor(&mut self, x: u16, y: u16) -> PyResult<()> {
+        self.get()?.set_cursor_position(RPosition { x, y });
+        Ok(())
     }
 
     /// Render a `List` with mutable selection state.
@@ -606,7 +641,7 @@ impl Frame {
         area: &Rect,
         state: &mut ListState,
     ) -> PyResult<()> {
-        self.get()
+        self.get()?
             .render_stateful_widget(widget.to_ratatui(), area.inner, &mut state.inner);
         Ok(())
     }
@@ -618,7 +653,7 @@ impl Frame {
         area: &Rect,
         state: &mut TableState,
     ) -> PyResult<()> {
-        self.get()
+        self.get()?
             .render_stateful_widget(widget.to_ratatui(), area.inner, &mut state.inner);
         Ok(())
     }
@@ -630,14 +665,20 @@ impl Frame {
         area: &Rect,
         state: &mut ScrollbarState,
     ) -> PyResult<()> {
-        self.get()
+        self.get()?
             .render_stateful_widget(widget.to_ratatui(), area.inner, &mut state.inner);
         Ok(())
     }
 
     /// Render a `TextPrompt` with the given `TextState`.
-    pub fn render_text_prompt(&mut self, prompt: &TextPrompt, area: &Rect, state: &TextState) {
-        prompt.render_raw(self.get(), area.inner, state);
+    pub fn render_text_prompt(
+        &mut self,
+        prompt: &TextPrompt,
+        area: &Rect,
+        state: &TextState,
+    ) -> PyResult<()> {
+        prompt.render_raw(self.get()?, area.inner, state);
+        Ok(())
     }
 
     /// Render a `PasswordPrompt` with the given `TextState`.
@@ -646,8 +687,9 @@ impl Frame {
         prompt: &PasswordPrompt,
         area: &Rect,
         state: &TextState,
-    ) {
-        prompt.render_raw(self.get(), area.inner, state);
+    ) -> PyResult<()> {
+        prompt.render_raw(self.get()?, area.inner, state);
+        Ok(())
     }
 
     fn __repr__(&self) -> String {
@@ -702,7 +744,11 @@ impl Terminal {
         enable_raw_mode().map_err(io_err_to_py)?;
         let backend = CrosstermBackend::new(io::stdout());
         if self.use_alt_screen {
-            execute!(io::stdout(), EnterAlternateScreen).map_err(io_err_to_py)?;
+            if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                let _ = disable_raw_mode();
+                return Err(io_err_to_py(err));
+            }
             self.alt_screen = true;
         }
         let options = RTerminalOptions {
@@ -780,20 +826,39 @@ impl Terminal {
     /// Restore the terminal (raw mode off, alternate screen left).
     pub fn restore(&mut self) -> PyResult<()> {
         if self.entered {
-            if self.alt_screen {
-                disable_raw_mode().map_err(io_err_to_py)?;
-                execute!(io::stdout(), LeaveAlternateScreen).map_err(io_err_to_py)?;
-                self.alt_screen = false;
-            } else {
-                // An inline/fixed viewport draws in the normal buffer: clear the
-                // block it owns so what is printed next starts on a clean line.
-                if let Some(term) = self.inner.as_mut() {
-                    term.clear().map_err(io_err_to_py)?;
-                    term.show_cursor().map_err(io_err_to_py)?;
+            let mut first_error = None;
+            if let Some(term) = self.inner.as_mut() {
+                if !self.alt_screen
+                    && let Err(err) = term.clear()
+                {
+                    first_error.get_or_insert(err);
                 }
-                disable_raw_mode().map_err(io_err_to_py)?;
+                if let Err(err) = term.show_cursor() {
+                    first_error.get_or_insert(err);
+                }
             }
-            self.entered = false;
+            let raw_restored = match disable_raw_mode() {
+                Ok(()) => true,
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    false
+                }
+            };
+            if self.alt_screen {
+                match execute!(io::stdout(), LeaveAlternateScreen) {
+                    Ok(()) => self.alt_screen = false,
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+            if raw_restored && !self.alt_screen {
+                self.entered = false;
+                self.inner = None;
+            }
+            if let Some(err) = first_error {
+                return Err(io_err_to_py(err));
+            }
         }
         Ok(())
     }
@@ -808,20 +873,13 @@ impl Terminal {
         let mut py_err: Option<PyErr> = None;
 
         let completed = term.try_draw(|frame| -> io::Result<()> {
-            let py_frame = py_frame(frame);
-            Python::attach(|py| match Py::new(py, py_frame) {
-                Ok(obj) => match draw_fn.call1((obj,)) {
-                    Ok(_) => Ok(()),
-                    Err(err) => {
-                        py_err = Some(err);
-                        Err(io::Error::other("python draw callback raised"))
-                    }
-                },
+            match call_with_frame(draw_fn, frame) {
+                Ok(()) => Ok(()),
                 Err(err) => {
                     py_err = Some(err);
-                    Err(io::Error::other("failed to create Frame"))
+                    Err(io::Error::other("python draw callback raised"))
                 }
-            })
+            }
         });
 
         match completed {
@@ -839,16 +897,9 @@ impl Terminal {
         let mut err = None;
 
         term.draw(|frame| {
-            // The holder never outlives this closure: it is created and
-            // dropped inside a single Python::attach call below.
-            let py_frame = py_frame(frame);
-            Python::attach(|py| {
-                if let Ok(obj) = Py::new(py, py_frame)
-                    && let Err(e) = draw_fn.call1((obj,))
-                {
-                    err = Some(e);
-                }
-            });
+            if let Err(e) = call_with_frame(draw_fn, frame) {
+                err = Some(e);
+            }
         })
         .map_err(io_err_to_py)?;
 
@@ -903,10 +954,18 @@ impl Terminal {
     /// returns the `KeyEvent`, or `None` when the timeout expires. Key release
     /// and repeat events are skipped, keeping the legacy semantics intact.
     #[pyo3(signature = (timeout_ms=0))]
-    pub fn poll_event(&self, timeout_ms: u64) -> PyResult<Option<PyKeyEvent>> {
+    pub fn poll_event(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Option<PyKeyEvent>> {
         let timeout = Duration::from_millis(timeout_ms);
-        if event::poll(timeout).map_err(io_err_to_py)?
-            && let Event::Key(key) = event::read().map_err(io_err_to_py)?
+        let next = py
+            .detach(|| -> io::Result<Option<Event>> {
+                if event::poll(timeout)? {
+                    Ok(Some(event::read()?))
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(io_err_to_py)?;
+        if let Some(Event::Key(key)) = next
             && key.kind == CtKeyEventKind::Press
         {
             return Ok(Some(PyKeyEvent::from_crossterm(key)));
@@ -920,25 +979,26 @@ impl Terminal {
     /// drains every event that is already pending. Returns a list of `Event`
     /// objects (empty when the timeout expires).
     #[pyo3(signature = (timeout_ms=0))]
-    pub fn poll_events(&self, timeout_ms: u64) -> PyResult<Vec<PyEvent>> {
-        let mut events = Vec::new();
-        if event::poll(Duration::from_millis(timeout_ms)).map_err(io_err_to_py)? {
-            events.push(PyEvent::from_crossterm(
-                event::read().map_err(io_err_to_py)?,
-            ));
-            while event::poll(Duration::ZERO).map_err(io_err_to_py)? {
-                events.push(PyEvent::from_crossterm(
-                    event::read().map_err(io_err_to_py)?,
-                ));
-            }
-        }
-        Ok(events)
+    pub fn poll_events(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Vec<PyEvent>> {
+        let events = py
+            .detach(|| -> io::Result<Vec<Event>> {
+                let mut events = Vec::new();
+                if event::poll(Duration::from_millis(timeout_ms))? {
+                    events.push(event::read()?);
+                    while event::poll(Duration::ZERO)? {
+                        events.push(event::read()?);
+                    }
+                }
+                Ok(events)
+            })
+            .map_err(io_err_to_py)?;
+        Ok(events.into_iter().map(PyEvent::from_crossterm).collect())
     }
 
     /// Block until the next terminal event arrives and return it.
-    pub fn read_event(&self) -> PyResult<PyEvent> {
+    pub fn read_event(&self, py: Python<'_>) -> PyResult<PyEvent> {
         Ok(PyEvent::from_crossterm(
-            event::read().map_err(io_err_to_py)?,
+            py.detach(event::read).map_err(io_err_to_py)?,
         ))
     }
 

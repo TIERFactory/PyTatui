@@ -5,11 +5,11 @@
 //! assertions possible from Python tests without a TTY:
 //!
 //! ```python
-//! from pytatui import Buffer, Rect, TestBackend
+//! from pytatui import Paragraph, TestBackend
 //!
 //! backend = TestBackend(10, 2)
-//! backend.clear()
-//! backend.assert_buffer_lines(["          ", "          "])
+//! backend.draw(lambda frame: frame.render_widget(Paragraph.from_string("hello"), frame.area))
+//! backend.assert_buffer_lines(["hello     ", "          "])
 //! print(backend.to_string())
 //! ```
 //!
@@ -41,6 +41,7 @@ use ratatui::text::Line as RLine;
 use crate::buffer::Buffer;
 use crate::errors::io_err_to_py;
 use crate::layout::{Position, Size};
+use crate::terminal::call_with_frame;
 use crate::text::{Line, Span};
 
 // ─── Conversion helpers ──────────────────────────────────────────────────────
@@ -205,6 +206,26 @@ impl TestBackend {
         match <RTestBackend as Backend>::clear(&mut self.inner) {
             Ok(()) => Ok(()),
             Err(never) => match never {},
+        }
+    }
+
+    /// Render one complete frame in memory using the same callback as Terminal.draw.
+    pub fn draw(&mut self, draw_fn: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut terminal =
+            ratatui::Terminal::new(self.inner.clone()).unwrap_or_else(|never| match never {});
+        terminal.clear().unwrap_or_else(|never| match never {});
+        let mut error = None;
+        terminal
+            .draw(|frame| {
+                if let Err(err) = call_with_frame(draw_fn, frame) {
+                    error = Some(err);
+                }
+            })
+            .unwrap_or_else(|never| match never {});
+        self.inner = terminal.backend().clone();
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 

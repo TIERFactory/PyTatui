@@ -42,7 +42,7 @@ pub struct Paragraph {
 }
 
 impl Paragraph {
-    pub(crate) fn to_ratatui(&self) -> RParagraph<'static> {
+    pub(crate) fn to_ratatui(&self) -> RParagraph<'_> {
         let mut para = RParagraph::new(self.text.to_ratatui());
         if let Some(ref b) = self.block {
             para = para.block(b.to_ratatui());

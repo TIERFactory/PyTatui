@@ -147,7 +147,7 @@ impl Span {
     }
 
     pub fn width(&self) -> usize {
-        self.content.chars().count()
+        self.to_ratatui().width()
     }
     fn __repr__(&self) -> String {
         format!("Span({:?})", self.content)
@@ -361,7 +361,11 @@ impl Text {
     #[staticmethod]
     pub fn from_string(s: &str) -> Text {
         Text {
-            lines: s.lines().map(Line::from_string).collect(),
+            lines: if s.is_empty() {
+                vec![Line::from_string("")]
+            } else {
+                s.lines().map(Line::from_string).collect()
+            },
             alignment: None,
             style: None,
         }

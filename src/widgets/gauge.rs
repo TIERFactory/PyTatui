@@ -34,7 +34,7 @@ pub struct Gauge {
 }
 
 impl Gauge {
-    pub(crate) fn to_ratatui(&self) -> RGauge<'static> {
+    pub(crate) fn to_ratatui(&self) -> RGauge<'_> {
         let ratio = self.ratio.unwrap_or_else(|| self.percent as f64 / 100.0);
         let mut g = RGauge::default().ratio(ratio.clamp(0.0, 1.0));
 

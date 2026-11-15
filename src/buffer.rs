@@ -588,9 +588,17 @@ impl Buffer {
 
     /// Write a plain string at `(x, y)` using an optional style.
     #[pyo3(signature = (x, y, text, style=None))]
-    pub fn set_string(&mut self, x: u16, y: u16, text: &str, style: Option<&Style>) {
+    pub fn set_string(
+        &mut self,
+        x: u16,
+        y: u16,
+        text: &str,
+        style: Option<&Style>,
+    ) -> PyResult<()> {
+        ensure_write_origin(self.inner.area, x, y)?;
         let s = style.map(|st| st.inner).unwrap_or_default();
         self.inner.set_string(x, y, text, s);
+        Ok(())
     }
 
     /// Write at most `width` columns of `text` at `(x, y)`.
@@ -611,9 +619,12 @@ impl Buffer {
     }
 
     /// Write a styled span at `(x, y)`.
-    pub fn set_span(&mut self, x: u16, y: u16, span: &Span) {
+    pub fn set_span(&mut self, x: u16, y: u16, span: &Span) -> PyResult<()> {
+        ensure_write_origin(self.inner.area, x, y)?;
         let rspan = span.to_ratatui();
-        self.inner.set_span(x, y, &rspan, span.width() as u16);
+        self.inner
+            .set_span(x, y, &rspan, span.width().min(u16::MAX as usize) as u16);
+        Ok(())
     }
 
     /// Write a line at `(x, y)`.
@@ -654,7 +665,7 @@ impl Buffer {
     pub fn get_string(&self, x: u16, y: u16, width: u16) -> PyResult<String> {
         let area = self.inner.area;
         let end_x = u32::from(x) + u32::from(width);
-        if x >= area.right() || y >= area.bottom() || end_x > u32::from(area.right()) {
+        if !area_contains(area, x, y) || end_x > u32::from(area.right()) {
             return Err(PyIndexError::new_err(format!(
                 "range ({x}, {y}, width={width}) is outside buffer area {area:?}"
             )));

@@ -45,7 +45,13 @@ ASYNC_APP = """
 posix_only = pytest.mark.skipif(os.name != "posix", reason="needs a pty")
 
 
-def run_in_pty(source: str, rows: int = 24, cols: int = 80, timeout: float = 20.0) -> bytes:
+def run_in_pty(
+    source: str,
+    rows: int = 24,
+    cols: int = 80,
+    timeout: float = 20.0,
+    send_on: bytes | None = None,
+) -> bytes:
     """Run source in a child process on a pty and return everything it drew."""
     import fcntl
     import pty
@@ -65,6 +71,7 @@ def run_in_pty(source: str, rows: int = 24, cols: int = 80, timeout: float = 20.
     os.set_blocking(fd, False)
 
     chunks = []
+    sent = False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         ready, _, _ = select.select([fd], [], [], 0.2)
@@ -79,6 +86,9 @@ def run_in_pty(source: str, rows: int = 24, cols: int = 80, timeout: float = 20.
         if not data:
             break
         chunks.append(data)
+        if send_on is not None and not sent and send_on in b"".join(chunks):
+            os.write(fd, b"\r")
+            sent = True
         if CURSOR_REPORT in data:
             # An inline viewport asks where the cursor is before its first frame
             os.write(fd, b"\x1b[20;1R")
@@ -140,3 +150,86 @@ class TestDrawingInline:
 
         assert b"ASYNC-INLINE" in drawn
         assert ALT_SCREEN_ON not in drawn
+
+    def test_saved_frames_are_invalid_after_both_draw_methods(self) -> None:
+        output = run_in_pty("""
+            import pytatui as rt
+            saved = []
+            with rt.Terminal() as term:
+                term.draw(lambda frame: saved.append(frame))
+                term.try_draw(lambda frame: saved.append(frame))
+                for frame in saved:
+                    try:
+                        frame.area
+                    except RuntimeError:
+                        print("EXPIRED-FRAME")
+                    else:
+                        raise AssertionError("saved frame was still active")
+        """)
+        assert output.count(b"EXPIRED-FRAME") == 2
+
+    def test_poll_releases_python_interpreter_lock(self) -> None:
+        output = run_in_pty("""
+            import threading
+            import time
+            import pytatui as rt
+            observed = []
+            with rt.Terminal():
+                worker = threading.Thread(target=lambda: (time.sleep(0.05), observed.append(time.monotonic())))
+                worker.start()
+                rt.poll(300)
+                ended = time.monotonic()
+                worker.join()
+                assert observed[0] < ended
+            print("THREAD-RAN")
+        """)
+        assert b"THREAD-RAN" in output
+
+    def test_fullscreen_restores_cursor_before_returning(self) -> None:
+        output = run_in_pty("""
+            import pytatui as rt
+            with rt.Terminal() as terminal:
+                terminal.draw(lambda frame: None)
+            print("AFTER-CONTEXT", flush=True)
+        """)
+        assert b"AFTER-CONTEXT" in output
+        assert b"\x1b[?25h" in output[:output.index(b"AFTER-CONTEXT")]
+
+    def test_blocking_prompt_allows_other_python_threads(self) -> None:
+        output = run_in_pty("""
+            import threading
+            import time
+            import pytatui as rt
+            def worker():
+                time.sleep(0.1)
+                print("THREAD-READY", flush=True)
+            thread = threading.Thread(target=worker)
+            thread.start()
+            rt.prompt_text("Prompt")
+            thread.join()
+            print("PROMPT-DONE", flush=True)
+        """, timeout=5.0, send_on=b"THREAD-READY")
+        assert b"THREAD-READY" in output
+        assert b"PROMPT-DONE" in output
+
+    def test_prompt_start_failure_restores_raw_mode(self) -> None:
+        output = run_in_pty("""
+            import os
+            import termios
+            import pytatui as rt
+            original = termios.tcgetattr(0)
+            stdout = os.dup(1)
+            os.close(1)
+            failed = False
+            try:
+                rt.prompt_text("Prompt")
+            except RuntimeError:
+                failed = True
+            finally:
+                os.dup2(stdout, 1)
+                os.close(stdout)
+            assert failed
+            assert termios.tcgetattr(0) == original
+            print("MODE-RESTORED", flush=True)
+        """)
+        assert b"MODE-RESTORED" in output

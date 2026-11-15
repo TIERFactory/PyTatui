@@ -36,12 +36,7 @@ impl Rect {
     #[new]
     pub fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self {
-            inner: RRect {
-                x,
-                y,
-                width,
-                height,
-            },
+            inner: RRect::new(x, y, width, height),
         }
     }
 

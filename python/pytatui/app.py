@@ -63,8 +63,18 @@ class AsyncTerminal:
         """Poll for a key event without leaving the event-loop thread."""
         if self._term is None:
             raise RuntimeError("AsyncTerminal is not active")
+        if timeout_ms < 0:
+            raise ValueError("timeout_ms must be non-negative")
+        deadline = time.monotonic() + timeout_ms / 1000
         await asyncio.sleep(0)
-        return self._term.poll_event(0)
+        while True:
+            event = self._term.poll_event(0)
+            if event is not None:
+                return event
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(remaining, 0.01))
 
     async def events(
         self,

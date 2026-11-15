@@ -1457,14 +1457,17 @@ impl PyEvent {
 /// ```
 #[pyfunction]
 #[pyo3(signature = (timeout_ms=0))]
-pub fn poll(timeout_ms: u64) -> PyResult<bool> {
-    ct_poll(Duration::from_millis(timeout_ms)).map_err(io_err_to_py)
+pub fn poll(py: Python<'_>, timeout_ms: u64) -> PyResult<bool> {
+    py.detach(|| ct_poll(Duration::from_millis(timeout_ms)))
+        .map_err(io_err_to_py)
 }
 
 /// Block until the next terminal event arrives and return it.
 #[pyfunction]
-pub fn read() -> PyResult<PyEvent> {
-    ct_read().map(PyEvent::from_crossterm).map_err(io_err_to_py)
+pub fn read(py: Python<'_>) -> PyResult<PyEvent> {
+    py.detach(ct_read)
+        .map(PyEvent::from_crossterm)
+        .map_err(io_err_to_py)
 }
 
 // ─── Event stream ────────────────────────────────────────────────────────────
@@ -1503,16 +1506,18 @@ impl EventStream {
     /// With no argument (or `timeout_ms=None`) this blocks until an event
     /// arrives; `timeout_ms=0` polls once and returns immediately.
     #[pyo3(signature = (timeout_ms=None))]
-    pub fn next_event(&self, timeout_ms: Option<u64>) -> PyResult<Option<PyEvent>> {
-        if let Some(timeout_ms) = timeout_ms
-            && !ct_poll(Duration::from_millis(timeout_ms)).map_err(io_err_to_py)?
-        {
-            return Ok(None);
-        }
-        ct_read()
-            .map(PyEvent::from_crossterm)
-            .map(Some)
-            .map_err(io_err_to_py)
+    pub fn next_event(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Option<PyEvent>> {
+        let event = py
+            .detach(|| {
+                if let Some(timeout_ms) = timeout_ms
+                    && !ct_poll(Duration::from_millis(timeout_ms))?
+                {
+                    return Ok(None);
+                }
+                ct_read().map(Some)
+            })
+            .map_err(io_err_to_py)?;
+        Ok(event.map(PyEvent::from_crossterm))
     }
 
     /// Return `self` — the stream is its own iterator.
@@ -1521,8 +1526,10 @@ impl EventStream {
     }
 
     /// Block until the next event arrives and return it (iterator protocol).
-    fn __next__(&self) -> PyResult<PyEvent> {
-        ct_read().map(PyEvent::from_crossterm).map_err(io_err_to_py)
+    fn __next__(&self, py: Python<'_>) -> PyResult<PyEvent> {
+        py.detach(ct_read)
+            .map(PyEvent::from_crossterm)
+            .map_err(io_err_to_py)
     }
 
     fn __repr__(&self) -> String {

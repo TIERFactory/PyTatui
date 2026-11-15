@@ -13,8 +13,6 @@
 //! - `shadow()` — soft shadow behind the block.
 //! - `horizontal_space()` / `vertical_space()` — border + padding + title extents.
 
-use std::sync::{Mutex, OnceLock};
-
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::HorizontalAlignment;
@@ -121,9 +119,7 @@ pub struct Block {
     titles: Vec<(Option<TitlePosition>, String)>,
     borders: u8, // bit flags: 1=top, 2=right, 4=bottom, 8=left
     border_type: BorderType,
-    /// Custom border symbols. Interned so it can be borrowed as `'static` by
-    /// the upstream `Block<'static>` this wrapper builds.
-    border_set: Option<&'static BorderSet>,
+    border_set: Option<BorderSet>,
     merge_borders: MergeStrategy,
     shadow: Option<Shadow>,
     style: Option<Style>,
@@ -166,7 +162,7 @@ impl Block {
             .any(|(pos, _)| (*pos).unwrap_or(self.title_position) == position)
     }
 
-    pub(crate) fn to_ratatui(&self) -> RBlock<'static> {
+    pub(crate) fn to_ratatui(&self) -> RBlock<'_> {
         let mut block = RBlock::default()
             .borders(self.borders_flags())
             .border_type(self.border_type.to_ratatui())
@@ -182,7 +178,7 @@ impl Block {
 
         // A custom border set overrides the border type (upstream `border_set`
         // also overwrites `border_type`).
-        if let Some(border_set) = self.border_set {
+        if let Some(border_set) = &self.border_set {
             block = block.border_set(border_set.to_ratatui());
         }
 
@@ -346,7 +342,7 @@ impl Block {
     /// ```
     pub fn border_set(&self, border_set: &BorderSet) -> Block {
         let mut b = self.clone();
-        b.border_set = Some(intern_border_set(border_set));
+        b.border_set = Some(border_set.clone());
         b
     }
 
@@ -483,30 +479,26 @@ impl Block {
     }
 }
 
-/// Intern a [`BorderSet`] once so it can be borrowed as `'static` by the
-/// upstream `Block<'static>` built in [`Block::to_ratatui`].
-///
-/// `ratatui::widgets::Block<'a>` stores borrows of its custom border strings,
-/// while this Python wrapper owns them. Distinct sets are leaked once and
-/// reused, so repeated `border_set()` calls do not grow memory.
-fn intern_border_set(border_set: &BorderSet) -> &'static BorderSet {
-    static CACHE: OnceLock<Mutex<Vec<&'static BorderSet>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for cached in guard.iter().copied() {
-        if *cached == *border_set {
-            return cached;
-        }
-    }
-    let leaked: &'static BorderSet = Box::leak(Box::new(border_set.clone()));
-    guard.push(leaked);
-    leaked
-}
-
 pub fn register_block(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Block>()?;
     m.add_class::<BorderType>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{buffer::Buffer, widgets::Widget};
+
+    #[test]
+    fn custom_border_is_owned_by_block() {
+        let block = {
+            let symbols = BorderSet::new(Some("+"), None, None, None, None, None, None, None);
+            Block::new().bordered().border_set(&symbols)
+        };
+        let area = RRect::new(0, 0, 4, 3);
+        let mut buffer = Buffer::empty(area);
+        block.to_ratatui().render(area, &mut buffer);
+        assert_eq!(buffer[(0, 0)].symbol(), "+");
+    }
 }

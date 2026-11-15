@@ -10,14 +10,14 @@ Version 1.0.0 targets Ratatui 0.30.2 and supports Python 3.10+.
 **Backend:** crossterm only — one cross-platform backend for Windows, Linux and macOS
 (termion, termwiz and termina are not supported).
 
-**Coverage:** v1.0.0 binds the full ratatui 0.30.2 + crossterm 0.29 public surface —
-widgets, layout, text, buffer, symbols, palettes, events (keyboard/mouse/paste/focus/resize),
-terminal & cursor commands, backend utilities and the terminal driver. See
-[MISSING_BINDINGS.md](MISSING_BINDINGS.md) for the audit that drove this release.
+**Coverage:** PyTatui exposes Ratatui widgets, layout, text, buffers, symbols,
+palettes, terminal events, and Crossterm commands. Some upstream APIs are adapted
+for Python or not yet exposed; see [MISSING_BINDINGS.md](MISSING_BINDINGS.md)
+for the current status.
 
-**Using it from an AI agent / writing code against it:** read [AGENTS.md](AGENTS.md) — a
-single-file guide with the mental model, verified copy-paste recipes for every feature, a
-pitfalls table and a complete generated API index. Runnable examples live in `examples/`
+**Using it from an AI agent / writing code against it:** read [Docs.md](Docs.md) — a
+single-file guide with the mental model, copy-paste recipes, a
+pitfalls table and an API reference. Runnable examples live in `examples/`
 (`headless_api_tour.py`, `agent_quickstart.py`, `agent_dashboard.py`, `agent_render_capture.py`).
 
 ## Installation

@@ -15,7 +15,9 @@ use std::num::NonZeroU16;
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use ratatui::buffer::{Buffer as RBuffer, Cell as RCell, CellDiffOption as RCellDiffOption};
+use ratatui::buffer::{
+    Buffer as RBuffer, Cell as RCell, CellDiffOption as RCellDiffOption, CellWidth,
+};
 use ratatui::layout::Rect as RRect;
 use ratatui::symbols::merge::MergeStrategy as RMergeStrategy;
 use ratatui::text::Line as RLine;
@@ -93,11 +95,7 @@ fn merge_strategy_from_py(obj: &Bound<'_, PyAny>) -> PyResult<RMergeStrategy> {
         return merge_strategy_from_str(&name);
     }
     if let Ok(strategy) = obj.extract::<crate::symbols::MergeStrategy>() {
-        return Ok(match strategy {
-            crate::symbols::MergeStrategy::Replace => RMergeStrategy::Replace,
-            crate::symbols::MergeStrategy::Exact => RMergeStrategy::Exact,
-            crate::symbols::MergeStrategy::Fuzzy => RMergeStrategy::Fuzzy,
-        });
+        return Ok(strategy.to_ratatui());
     }
     Err(PyTypeError::new_err(
         "strategy must be a MergeStrategy or one of 'replace', 'exact', 'fuzzy'",
@@ -205,8 +203,8 @@ fn variant_name(option: RCellDiffOption) -> &'static str {
 ///
 /// Values returned by `Buffer.cell`, `Buffer.get`, `Buffer.get_mut` and
 /// `Buffer.content` are detached copies: mutate the copy in place with the
-/// setters, then write it back with `Buffer.set_cell`. This mirrors the value
-/// semantics of the underlying Rust type.
+/// setters, then write it back with `Buffer.set_cell`, or use
+/// `Buffer.edit_cell` to apply an edit automatically.
 ///
 /// ```python
 /// from pytatui import Buffer, BufferCell, Color, Rect
@@ -224,12 +222,17 @@ pub struct BufferCell {
 
 #[pymethods]
 impl BufferCell {
-    /// Create a cell with the given symbol (`" "` by default).
+    /// Create an empty cell, or a cell with an explicitly set symbol.
+    ///
+    /// An empty cell displays as a space but accepts a first merged symbol;
+    /// an explicit `" "` behaves differently with exact and fuzzy merges.
     #[new]
-    #[pyo3(signature = (symbol=" "))]
-    pub fn new(symbol: &str) -> Self {
+    #[pyo3(signature = (symbol=None))]
+    pub fn new(symbol: Option<&str>) -> Self {
         let mut inner = RCell::default();
-        inner.set_symbol(symbol);
+        if let Some(symbol) = symbol {
+            inner.set_symbol(symbol);
+        }
         Self { inner }
     }
 
@@ -240,8 +243,9 @@ impl BufferCell {
     }
 
     /// Set the displayed symbol (may be a multi-column grapheme cluster).
-    pub fn set_symbol(&mut self, symbol: &str) {
-        self.inner.set_symbol(symbol);
+    pub fn set_symbol<'py>(mut slf: PyRefMut<'py, Self>, symbol: &str) -> PyRefMut<'py, Self> {
+        slf.inner.set_symbol(symbol);
+        slf
     }
 
     /// Merge `symbol` into the current symbol using the box-drawing merge
@@ -251,21 +255,21 @@ impl BufferCell {
     /// (`"replace"`, `"exact"` or `"fuzzy"`); it defaults to
     /// `MergeStrategy.Replace`.
     #[pyo3(signature = (symbol, strategy=None))]
-    pub fn merge_symbol(
-        &mut self,
+    pub fn merge_symbol<'py>(
+        mut slf: PyRefMut<'py, Self>,
         symbol: &str,
         strategy: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
+    ) -> PyResult<PyRefMut<'py, Self>> {
         let strategy = match strategy {
             Some(strategy) => merge_strategy_from_py(strategy)?,
             None => RMergeStrategy::Replace,
         };
-        self.inner.merge_symbol(symbol, strategy);
-        Ok(())
+        slf.inner.merge_symbol(symbol, strategy);
+        Ok(slf)
     }
 
     /// Set the symbol to a single character. Raises `ValueError` otherwise.
-    pub fn set_char(&mut self, ch: &str) -> PyResult<()> {
+    pub fn set_char<'py>(mut slf: PyRefMut<'py, Self>, ch: &str) -> PyResult<PyRefMut<'py, Self>> {
         let mut chars = ch.chars();
         let Some(ch) = chars.next() else {
             return Err(PyValueError::new_err(
@@ -277,8 +281,8 @@ impl BufferCell {
                 "set_char expects exactly one character",
             ));
         }
-        self.inner.set_char(ch);
-        Ok(())
+        slf.inner.set_char(ch);
+        Ok(slf)
     }
 
     /// Foreground colour.
@@ -290,8 +294,9 @@ impl BufferCell {
     }
 
     /// Set the foreground colour.
-    pub fn set_fg(&mut self, color: &Color) {
-        self.inner.set_fg(color.inner);
+    pub fn set_fg<'py>(mut slf: PyRefMut<'py, Self>, color: &Color) -> PyRefMut<'py, Self> {
+        slf.inner.set_fg(color.inner);
+        slf
     }
 
     /// Background colour.
@@ -303,8 +308,9 @@ impl BufferCell {
     }
 
     /// Set the background colour.
-    pub fn set_bg(&mut self, color: &Color) {
-        self.inner.set_bg(color.inner);
+    pub fn set_bg<'py>(mut slf: PyRefMut<'py, Self>, color: &Color) -> PyRefMut<'py, Self> {
+        slf.inner.set_bg(color.inner);
+        slf
     }
 
     /// Underline colour.
@@ -331,8 +337,9 @@ impl BufferCell {
     }
 
     /// Apply a style: set colours that are defined and add/remove modifiers.
-    pub fn set_style(&mut self, style: &Style) {
-        self.inner.set_style(style.inner);
+    pub fn set_style<'py>(mut slf: PyRefMut<'py, Self>, style: &Style) -> PyRefMut<'py, Self> {
+        slf.inner.set_style(style.inner);
+        slf
     }
 
     /// Whether this cell is flagged with the legacy `skip` flag.
@@ -345,8 +352,9 @@ impl BufferCell {
     /// Set the legacy `skip` flag (prefer `set_diff_option` with
     /// `CellDiffOption.skip()`).
     #[allow(deprecated)]
-    pub fn set_skip(&mut self, skip: bool) {
-        self.inner.set_skip(skip);
+    pub fn set_skip(mut slf: PyRefMut<'_, Self>, skip: bool) -> PyRefMut<'_, Self> {
+        slf.inner.set_skip(skip);
+        slf
     }
 
     /// How this cell participates in diffing.
@@ -358,8 +366,25 @@ impl BufferCell {
     }
 
     /// Set how this cell participates in diffing.
-    pub fn set_diff_option(&mut self, option: &CellDiffOption) {
-        self.inner.set_diff_option(option.inner);
+    pub fn set_diff_option<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        option: &CellDiffOption,
+    ) -> PyRefMut<'py, Self> {
+        slf.inner.set_diff_option(option.inner);
+        slf
+    }
+
+    /// Effective terminal width, including a forced diff width when present.
+    pub fn cell_width(&self) -> u16 {
+        let symbol = self.inner.symbol();
+        if !matches!(self.inner.diff_option, RCellDiffOption::ForcedWidth(_))
+            && symbol.len() == 1
+            && symbol.as_bytes()[0].is_ascii_control()
+        {
+            // Avoid upstream's debug assertion for a low-level control symbol.
+            return 1;
+        }
+        self.inner.cell_width()
     }
 
     /// Reset the cell to a blank, unstyled state.
@@ -414,23 +439,48 @@ impl Buffer {
         }
     }
 
-    /// Create a buffer covering `area` with every cell set to `symbol`.
+    /// Create a buffer filled with a symbol or a complete `BufferCell`.
+    ///
+    /// The legacy `symbol` argument accepts either a string or a `BufferCell`;
+    /// a cell may alternatively be passed with the keyword `cell`.
     #[staticmethod]
-    #[pyo3(signature = (area, symbol=" "))]
-    pub fn filled(area: &Rect, symbol: &str) -> Self {
-        let mut cell = RCell::default();
-        cell.set_symbol(symbol);
-        Self {
-            inner: RBuffer::filled(area.inner, cell),
-        }
+    #[pyo3(signature = (area, symbol=None, *, cell=None))]
+    pub fn filled(
+        area: &Rect,
+        symbol: Option<&Bound<'_, PyAny>>,
+        cell: Option<&BufferCell>,
+    ) -> PyResult<Self> {
+        let fill = if let Some(cell) = cell {
+            if symbol.is_some() {
+                return Err(PyTypeError::new_err("pass either symbol or cell, not both"));
+            }
+            cell.inner.clone()
+        } else if let Some(symbol) = symbol {
+            if let Ok(cell) = symbol.extract::<PyRef<'_, BufferCell>>() {
+                cell.inner.clone()
+            } else if let Ok(symbol) = symbol.extract::<&str>() {
+                let mut cell = RCell::default();
+                cell.set_symbol(symbol);
+                cell
+            } else {
+                return Err(PyTypeError::new_err("symbol must be a str or BufferCell"));
+            }
+        } else {
+            let mut cell = RCell::default();
+            cell.set_symbol(" ");
+            cell
+        };
+        Ok(Self {
+            inner: RBuffer::filled(area.inner, fill),
+        })
     }
 
     /// Build a buffer from an iterable of lines (`str`, `Line` or `list[Span]`).
     ///
     /// Two call forms are supported:
     ///
-    /// - `Buffer.with_lines(lines)` — the area is computed from the lines
-    ///   (upstream ratatui behaviour).
+    /// - `Buffer.with_lines(lines)` — the area is computed from the rendered
+    ///   terminal widths of the lines.
     /// - `Buffer.with_lines(area, lines)` — the lines are laid out from the top
     ///   left of `area`, truncated to its width and height.
     #[staticmethod]
@@ -458,7 +508,15 @@ impl Buffer {
         let area = match area {
             Some(area) => area,
             None => {
-                let width = lines.iter().map(RLine::width).max().unwrap_or(0);
+                let width = lines
+                    .iter()
+                    .map(|line| {
+                        line.styled_graphemes(ratatui::style::Style::default())
+                            .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(0);
                 let width = u16::try_from(width)
                     .map_err(|_| PyValueError::new_err("line is too wide for a buffer"))?;
                 let height = u16::try_from(lines.len())
@@ -559,6 +617,23 @@ impl Buffer {
         Ok(())
     }
 
+    /// Edit a detached cell and copy it back only if `edit(cell)` succeeds.
+    ///
+    /// The callback cannot access this buffer while it is being edited, and
+    /// retained references to the cell remain detached after the call.
+    pub fn edit_cell(
+        &mut self,
+        py: Python<'_>,
+        x: u16,
+        y: u16,
+        edit: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let cell = Py::new(py, self.get(x, y)?)?;
+        edit.call1((cell.clone_ref(py),))?;
+        let updated = cell.try_borrow(py)?;
+        self.set_cell(x, y, &updated)
+    }
+
     /// The flat content index of the cell at `(x, y)`.
     ///
     /// Raises `IndexError` when the coordinates are outside the buffer, instead
@@ -618,13 +693,21 @@ impl Buffer {
         Ok(self.inner.set_stringn(x, y, text, width, style))
     }
 
-    /// Write a styled span at `(x, y)`.
-    pub fn set_span(&mut self, x: u16, y: u16, span: &Span) -> PyResult<()> {
+    /// Write a styled span at `(x, y)`, returning the end coordinates.
+    ///
+    /// `max_width` defaults to the remaining width of the buffer row.
+    #[pyo3(signature = (x, y, span, max_width=None))]
+    pub fn set_span(
+        &mut self,
+        x: u16,
+        y: u16,
+        span: &Span,
+        max_width: Option<u16>,
+    ) -> PyResult<(u16, u16)> {
         ensure_write_origin(self.inner.area, x, y)?;
         let rspan = span.to_ratatui();
-        self.inner
-            .set_span(x, y, &rspan, span.width().min(u16::MAX as usize) as u16);
-        Ok(())
+        let max_width = max_width.unwrap_or_else(|| self.inner.area.right().saturating_sub(x));
+        Ok(self.inner.set_span(x, y, &rspan, max_width))
     }
 
     /// Write a line at `(x, y)`.
@@ -683,7 +766,7 @@ impl Buffer {
         self.inner.reset();
     }
 
-    /// Merge `other` into `self` (other overwrites non-empty cells).
+    /// Merge `other` into `self` (all overlapping cells, including blanks, overwrite).
     pub fn merge(&mut self, other: &Buffer) {
         self.inner.merge(&other.inner);
     }

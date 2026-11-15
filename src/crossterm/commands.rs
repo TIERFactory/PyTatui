@@ -2,9 +2,9 @@
 //!
 //! Every command class mirrors a crossterm [`Command`] and exposes
 //! `.execute()` (write to stdout, then flush) and `.queue()` (write to stdout
-//! without flushing). Call the module-level `flush()` after a batch of
-//! `.queue()` calls, or `.execute()` a later command: both flush the shared
-//! stdout buffer, which is what makes queued commands take effect.
+//! without explicitly flushing). Stdout may also flush on its own. Use the
+//! module-level `queue` / `execute` helpers for Python writers, or
+//! `command_ansi` to get the ANSI representation.
 //!
 //! # Naming
 //!
@@ -34,8 +34,9 @@
 use std::fmt;
 use std::io::{self, Write};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyTuple};
 
 use crossterm::{Command, cursor as ccursor, style as cstyle, terminal as cterminal};
 
@@ -129,6 +130,7 @@ macro_rules! count_command {
         #[pyclass(module = "pytatui", from_py_object)]
         #[derive(Clone, Debug)]
         pub struct $name {
+            #[pyo3(get)]
             count: u16,
         }
 
@@ -174,7 +176,9 @@ macro_rules! count_command {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct MoveTo {
+    #[pyo3(get)]
     x: u16,
+    #[pyo3(get)]
     y: u16,
 }
 
@@ -211,6 +215,7 @@ impl MoveTo {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct MoveToColumn {
+    #[pyo3(get)]
     column: u16,
 }
 
@@ -247,6 +252,7 @@ impl MoveToColumn {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct MoveToRow {
+    #[pyo3(get)]
     row: u16,
 }
 
@@ -822,6 +828,12 @@ impl AnsiColor {
             .ok_or_else(|| PyValueError::new_err(format!("unknown ANSI colour name: {name}")))
     }
 
+    /// Parse a Crossterm ANSI colour payload such as `5;26` or `2;1;2;3`.
+    #[staticmethod]
+    pub fn parse_ansi(text: &str) -> Option<Self> {
+        cstyle::Color::parse_ansi(text).map(Self::from_inner)
+    }
+
     /// The terminal default colour.
     #[staticmethod]
     pub fn reset() -> Self {
@@ -947,6 +959,88 @@ impl AnsiColor {
     }
 
     fn __eq__(&self, other: &AnsiColor) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// An ANSI foreground, background, or underline colour.
+#[pyclass(module = "pytatui", from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colored {
+    inner: cstyle::Colored,
+}
+
+#[pymethods]
+impl Colored {
+    #[staticmethod]
+    pub fn foreground(color: &AnsiColor) -> Self {
+        Self {
+            inner: cstyle::Colored::ForegroundColor(color.inner),
+        }
+    }
+
+    #[staticmethod]
+    pub fn background(color: &AnsiColor) -> Self {
+        Self {
+            inner: cstyle::Colored::BackgroundColor(color.inner),
+        }
+    }
+
+    #[staticmethod]
+    pub fn underline(color: &AnsiColor) -> Self {
+        Self {
+            inner: cstyle::Colored::UnderlineColor(color.inner),
+        }
+    }
+
+    #[staticmethod]
+    pub fn parse_ansi(text: &str) -> Option<Self> {
+        cstyle::Colored::parse_ansi(text).map(|inner| Self { inner })
+    }
+
+    #[staticmethod]
+    pub fn ansi_color_disabled() -> bool {
+        cstyle::Colored::ansi_color_disabled()
+    }
+
+    #[staticmethod]
+    pub fn ansi_color_disabled_memoized() -> bool {
+        cstyle::Colored::ansi_color_disabled_memoized()
+    }
+
+    #[staticmethod]
+    pub fn set_ansi_color_disabled(disabled: bool) {
+        cstyle::Colored::set_ansi_color_disabled(disabled);
+    }
+
+    #[getter]
+    pub fn kind(&self) -> &'static str {
+        match self.inner {
+            cstyle::Colored::ForegroundColor(_) => "foreground",
+            cstyle::Colored::BackgroundColor(_) => "background",
+            cstyle::Colored::UnderlineColor(_) => "underline",
+        }
+    }
+
+    #[getter]
+    pub fn color(&self) -> AnsiColor {
+        let color = match self.inner {
+            cstyle::Colored::ForegroundColor(color)
+            | cstyle::Colored::BackgroundColor(color)
+            | cstyle::Colored::UnderlineColor(color) => color,
+        };
+        AnsiColor::from_inner(color)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Colored({:?})", self.inner)
+    }
+
+    fn __eq__(&self, other: &Colored) -> bool {
         self.inner == other.inner
     }
 }
@@ -1224,6 +1318,19 @@ impl TextAttribute {
     /// The SGR parameter string for this attribute (e.g. `"1"` for bold).
     pub fn sgr(&self) -> String {
         self.inner.sgr()
+    }
+
+    /// The bit used for this attribute in an `Attributes` set.
+    pub fn bytes(&self) -> u32 {
+        self.inner.bytes()
+    }
+
+    /// All supported attributes, in Crossterm's variant order.
+    #[staticmethod]
+    pub fn iterator() -> Vec<TextAttribute> {
+        cstyle::Attribute::iterator()
+            .map(|inner| TextAttribute { inner })
+            .collect()
     }
 
     fn __repr__(&self) -> String {
@@ -1521,6 +1628,42 @@ impl StyledContent {
     #[getter]
     pub fn style(&self) -> AnsiContentStyle {
         self.style
+    }
+
+    /// Return this text with the foreground colour replaced.
+    pub fn with_color(&self, color: &AnsiColor) -> Self {
+        Self {
+            content: self.content.clone(),
+            style: self.style.fg(color),
+        }
+    }
+
+    /// Return this text with the background colour replaced.
+    pub fn on(&self, color: &AnsiColor) -> Self {
+        Self {
+            content: self.content.clone(),
+            style: self.style.bg(color),
+        }
+    }
+
+    /// Return this text with the underline colour replaced.
+    pub fn underline(&self, color: &AnsiColor) -> Self {
+        Self {
+            content: self.content.clone(),
+            style: self.style.underline(color),
+        }
+    }
+
+    /// Return this text with the given attribute added.
+    pub fn attribute(&self, attribute: &TextAttribute) -> Self {
+        Self {
+            content: self.content.clone(),
+            style: self.style.set_attribute(attribute),
+        }
+    }
+
+    fn __str__(&self) -> String {
+        self.style.inner.apply(self.content.as_str()).to_string()
     }
 
     fn __repr__(&self) -> String {
@@ -2151,7 +2294,7 @@ impl ClipboardSelection {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct CopyToClipboard {
-    content: String,
+    content: Vec<u8>,
     destination: ClipboardSelection,
 }
 
@@ -2161,7 +2304,7 @@ impl Command for CopyToClipboard {
             f,
             "\x1b]52;{};{}\x1b\\",
             self.destination.to_pc(),
-            base64_encode(self.content.as_bytes())
+            base64_encode(&self.content)
         )
     }
 
@@ -2172,11 +2315,6 @@ impl Command for CopyToClipboard {
             "OSC 52 clipboard copy is not supported through the Windows console API",
         ))
     }
-
-    #[cfg(windows)]
-    fn is_ansi_code_supported(&self) -> bool {
-        true
-    }
 }
 
 #[pymethods]
@@ -2186,7 +2324,17 @@ impl CopyToClipboard {
     #[pyo3(signature = (content, destination=None))]
     pub fn new(content: &str, destination: Option<ClipboardSelection>) -> Self {
         Self {
-            content: content.to_string(),
+            content: content.as_bytes().to_vec(),
+            destination: destination.unwrap_or_else(|| ClipboardSelection::new(None)),
+        }
+    }
+
+    /// Create a clipboard command from arbitrary bytes.
+    #[staticmethod]
+    #[pyo3(signature = (content, destination=None))]
+    pub fn from_bytes(content: Vec<u8>, destination: Option<ClipboardSelection>) -> Self {
+        Self {
+            content,
             destination: destination.unwrap_or_else(|| ClipboardSelection::new(None)),
         }
     }
@@ -2195,7 +2343,7 @@ impl CopyToClipboard {
     #[staticmethod]
     pub fn to_clipboard_from(content: &str) -> Self {
         Self {
-            content: content.to_string(),
+            content: content.as_bytes().to_vec(),
             destination: ClipboardSelection {
                 types: vec![ClipboardType::Clipboard()],
             },
@@ -2206,16 +2354,23 @@ impl CopyToClipboard {
     #[staticmethod]
     pub fn to_primary_from(content: &str) -> Self {
         Self {
-            content: content.to_string(),
+            content: content.as_bytes().to_vec(),
             destination: ClipboardSelection {
                 types: vec![ClipboardType::Primary()],
             },
         }
     }
 
-    /// The text this command copies.
+    /// The copied content as UTF-8 text, when it is valid UTF-8.
     #[getter]
-    pub fn content(&self) -> String {
+    pub fn content(&self) -> PyResult<String> {
+        String::from_utf8(self.content.clone())
+            .map_err(|_| PyValueError::new_err("clipboard content is not UTF-8; use content_bytes"))
+    }
+
+    /// The original bytes copied by this command.
+    #[getter]
+    pub fn content_bytes(&self) -> Vec<u8> {
         self.content.clone()
     }
 
@@ -2242,6 +2397,147 @@ impl CopyToClipboard {
             self.destination.to_pc()
         )
     }
+}
+
+/// Return the ANSI text emitted by a Crossterm command.
+#[pyfunction]
+pub fn command_ansi(command: &Bound<'_, PyAny>) -> PyResult<String> {
+    macro_rules! try_commands {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                if let Ok(command) = command.extract::<PyRef<'_, $ty>>() {
+                    let mut output = String::new();
+                    command.command().write_ansi(&mut output).map_err(|err| {
+                        pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "failed to format command: {err}"
+                        ))
+                    })?;
+                    return Ok(output);
+                }
+            )*
+        };
+    }
+    try_commands!(
+        MoveTo,
+        MoveToColumn,
+        MoveToRow,
+        MoveToNextLine,
+        MoveToPreviousLine,
+        MoveUp,
+        MoveDown,
+        MoveLeft,
+        MoveRight,
+        SavePosition,
+        RestorePosition,
+        Hide,
+        Show,
+        EnableBlinking,
+        DisableBlinking,
+        SetCursorStyle,
+        ClearTerminal,
+        ScrollUp,
+        ScrollDown,
+        SetTitle,
+        SetSize,
+        EnterAlternateScreen,
+        LeaveAlternateScreen,
+        EnableLineWrap,
+        DisableLineWrap,
+        BeginSynchronizedUpdate,
+        EndSynchronizedUpdate,
+        Print,
+        PrintStyledContent,
+        SetForegroundColor,
+        SetBackgroundColor,
+        SetUnderlineColor,
+        ResetColor,
+        SetAttribute,
+        SetAttributes,
+        SetColors,
+        SetStyle,
+    );
+    if let Ok(command) = command.extract::<PyRef<'_, CopyToClipboard>>() {
+        let mut output = String::new();
+        command.write_ansi(&mut output).map_err(|err| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("failed to format command: {err}"))
+        })?;
+        return Ok(output);
+    }
+    if let Some(output) = super::event::event_command_ansi(command)? {
+        return Ok(output);
+    }
+    Err(PyTypeError::new_err("expected a Crossterm command"))
+}
+
+fn write_commands(
+    writer: &Bound<'_, PyAny>,
+    commands: &Bound<'_, PyTuple>,
+    binary: bool,
+) -> PyResult<()> {
+    for command in commands.iter() {
+        let output = command_ansi(&command)?;
+        if binary {
+            let mut remaining = output.as_bytes();
+            while !remaining.is_empty() {
+                let written: usize = writer
+                    .call_method1("write", (PyBytes::new(writer.py(), remaining),))?
+                    .extract()?;
+                if written == 0 || written > remaining.len() {
+                    return Err(pyo3::exceptions::PyOSError::new_err(
+                        "writer returned an invalid byte count",
+                    ));
+                }
+                remaining = &remaining[written..];
+            }
+        } else {
+            let mut remaining = output.as_str();
+            while !remaining.is_empty() {
+                let written: usize = writer.call_method1("write", (remaining,))?.extract()?;
+                let count = remaining.chars().count();
+                if written == 0 || written > count {
+                    return Err(pyo3::exceptions::PyOSError::new_err(
+                        "writer returned an invalid character count",
+                    ));
+                }
+                let offset = if written == count {
+                    remaining.len()
+                } else {
+                    remaining
+                        .char_indices()
+                        .nth(written)
+                        .map(|(index, _)| index)
+                        .unwrap_or(remaining.len())
+                };
+                remaining = &remaining[offset..];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write commands to a Python text writer without flushing.
+/// Set `binary=True` for a binary writer. ANSI output requires terminal support.
+#[pyfunction]
+#[pyo3(signature = (writer, *commands, binary=false))]
+pub fn queue(
+    writer: &Bound<'_, PyAny>,
+    commands: &Bound<'_, PyTuple>,
+    binary: bool,
+) -> PyResult<()> {
+    write_commands(writer, commands, binary)
+}
+
+/// Write commands to a Python writer and flush it.
+#[pyfunction]
+#[pyo3(signature = (writer, *commands, binary=false))]
+pub fn execute(
+    writer: &Bound<'_, PyAny>,
+    commands: &Bound<'_, PyTuple>,
+    binary: bool,
+) -> PyResult<()> {
+    write_commands(writer, commands, binary)?;
+    writer.call_method0("flush")?;
+    Ok(())
 }
 
 // ─── TTY ─────────────────────────────────────────────────────────────────────
@@ -2291,6 +2587,7 @@ pub fn register_commands(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()
 
     // ANSI style classes and commands.
     m.add_class::<AnsiColor>()?;
+    m.add_class::<Colored>()?;
     m.add_class::<TextAttribute>()?;
     m.add_class::<Attributes>()?;
     m.add_class::<AnsiColors>()?;
@@ -2324,6 +2621,9 @@ pub fn register_commands(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()
     m.add_function(wrap_pyfunction!(supports_ansi, m)?)?;
     m.add_function(wrap_pyfunction!(available_color_count, m)?)?;
     m.add_function(wrap_pyfunction!(force_color_output, m)?)?;
+    m.add_function(wrap_pyfunction!(command_ansi, m)?)?;
+    m.add_function(wrap_pyfunction!(queue, m)?)?;
+    m.add_function(wrap_pyfunction!(execute, m)?)?;
     m.add_function(wrap_pyfunction!(style, m)?)?;
     m.add_function(wrap_pyfunction!(is_tty, m)?)?;
 

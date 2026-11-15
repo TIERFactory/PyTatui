@@ -12,6 +12,7 @@ use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::Constraint as RConstraint;
 use ratatui::layout::Rect as RRect;
+use ratatui::text::Text as RText;
 use ratatui::widgets::{
     Cell as RCell, HighlightSpacing as RHighlightSpacing, Row as RRow, Table as RTable,
     TableState as RTableState,
@@ -476,7 +477,7 @@ pub struct Table {
     highlight_style: Option<Style>,
     column_highlight_style: Option<Style>,
     cell_highlight_style: Option<Style>,
-    highlight_symbol: Option<String>,
+    highlight_symbol: Option<RText<'static>>,
     column_spacing: u16,
     highlight_spacing: Option<HighlightSpacing>,
     flex: Flex,
@@ -510,14 +511,10 @@ impl Table {
             table = table.cell_highlight_style(s.inner);
         }
         if let Some(ref sym) = self.highlight_symbol {
-            table = table.highlight_symbol(sym.as_str());
+            table = table.highlight_symbol(sym.clone());
         }
-        // Preserve the historic PyTatui behaviour (symbol implies always-allocated
-        // spacing) unless the user configured the spacing explicitly.
         if let Some(ref spacing) = self.highlight_spacing {
             table = table.highlight_spacing(spacing.to_ratatui());
-        } else if self.highlight_symbol.is_some() {
-            table = table.highlight_spacing(RHighlightSpacing::Always);
         }
         table = table.flex(self.flex.to_ratatui());
         table
@@ -590,10 +587,10 @@ impl Table {
         t.highlight_style = Some(style.clone());
         t
     }
-    pub fn highlight_symbol(&self, sym: &str) -> Table {
+    pub fn highlight_symbol(&self, sym: &Bound<'_, PyAny>) -> PyResult<Table> {
         let mut t = self.clone();
-        t.highlight_symbol = Some(sym.to_string());
-        t
+        t.highlight_symbol = Some(super::text_from_py(sym)?);
+        Ok(t)
     }
     pub fn column_spacing(&self, n: u16) -> Table {
         let mut t = self.clone();

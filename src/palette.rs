@@ -117,6 +117,12 @@ impl Palette {
         }
     }
 
+    /// Create a palette from eleven packed RGB values in shade order.
+    #[staticmethod]
+    pub fn from_variants(variants: [u32; 11]) -> Self {
+        Self::from_hex(variants)
+    }
+
     /// Shade 50 (lightest).
     #[getter]
     pub fn c50(&self) -> Color {
@@ -271,6 +277,12 @@ impl AccentedPalette {
         }
     }
 
+    /// Create a palette from ten packed RGB shades followed by four accents.
+    #[staticmethod]
+    pub fn from_variants(variants: [u32; 14]) -> Self {
+        Self::from_hex(variants)
+    }
+
     /// Shade 50 (lightest).
     #[getter]
     pub fn c50(&self) -> Color {
@@ -422,6 +434,12 @@ impl NonAccentedPalette {
             c800: c800.map_or(RColor::Reset, |c| c.inner),
             c900: c900.map_or(RColor::Reset, |c| c.inner),
         }
+    }
+
+    /// Create a palette from ten packed RGB values in shade order.
+    #[staticmethod]
+    pub fn from_variants(variants: [u32; 10]) -> Self {
+        Self::from_hex(variants)
     }
 
     /// Shade 50 (lightest).

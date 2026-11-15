@@ -1,8 +1,8 @@
 # PyTatui — the AI agent's complete usage guide
 
-> **What this file is.** A single, self-contained reference for AI coding agents (and humans) that need to **write working code with PyTatui**: a Python library that exposes the full public API of [ratatui](https://ratatui.rs) 0.30.2 through the **crossterm** backend. It explains the mental model, the exact conventions, copy-paste recipes for every major feature, a pitfalls table built from real failures, and a complete generated API index.
+> **What this file is.** A reference for AI coding agents and humans writing PyTatui code. It covers the mental model, examples, pitfalls, and an API index for the [ratatui](https://ratatui.rs) 0.30.2 bindings using **crossterm**.
 >
-> **Canonical companion files:** `python/pytatui/_pytatui.pyi` (exact type signatures), `examples/agent_*.py` (tested examples), `MISSING_BINDINGS.md` (what the library covers and what it deliberately does not).
+> **Canonical companion files:** `python/pytatui/_pytatui.pyi` (type declarations), `examples/agent_*.py` (tested examples), `MISSING_BINDINGS.md` (coverage and limitations).
 
 **TL;DR for an agent with 60 seconds:**
 
@@ -31,10 +31,10 @@ with rt.Terminal() as term:              # real TTY required
 |---|---|
 | Package | `pytatui` — one import, one native module (`pytatui._pytatui`), no optional runtime extras |
 | Version | `pytatui.__version__ == "1.0.0"`, `pytatui.__ratatui_version__ == "0.30.2"` |
-| Upstream API | ratatui 0.30.2 (core/widgets/macros) + crossterm 0.29 |
+| Upstream API | ratatui 0.30.2 (core/widgets; Rust macros disabled) + crossterm 0.29 |
 | Backend | **crossterm only** — Windows, Linux, macOS; termion/termwiz/termina are not supported |
 | Python | 3.10+ (`abi3` wheels), single wheel per OS/arch |
-| Exports | 393 names at package root; 185 classes + 25 module functions + 178 constants |
+| Exports | Public names are re-exported at the package root; see `pytatui.__all__` |
 | Threading | The terminal driver is **thread-affine** (PyO3 `unsendable`): create and use it on one thread, normally the main thread |
 | Not bound | Rust traits (`Widget`, `Backend`, `Stylize`, …) and iterator/borrow internals — see §9 |
 
@@ -71,13 +71,14 @@ pip install pytatui-1.0.0-cp310-abi3-<platform>.whl
 import pytatui as rt
 assert rt.__version__ == "1.0.0"
 assert rt.__ratatui_version__ == "0.30.2"
-assert len(rt.__all__) == 393
+assert "Terminal" in rt.__all__
 print(rt.__version__)
 ```
 
 **Environment used while writing code/tests:** PyTatui runs a real terminal. In CI or a sandbox there is no TTY, so:
 * pure data APIs (layout, style, buffer, widget construction, events, commands, symbols, calendars) work everywhere;
-* rendering (`Terminal.draw`) needs a TTY — use the pty helper in §4.12 C on Linux/macOS, or skip rendering assertions on Windows/CI check runners without a pty.
+* rendering to a real terminal needs a TTY; for headless rendering use
+  `Terminal.with_backend(TestBackend(...))` or `TestBackend.draw` (§4.12 B).
 
 ---
 
@@ -403,7 +404,9 @@ rt.PopKeyboardEnhancementFlags().execute()
 rt.DisableMouseCapture().execute()
 ```
 
-`rt.EventStream()` is a synchronous adapter: `stream.next_event(timeout_ms)` returns `Event | None`, `next(stream)` blocks for one event.
+`rt.EventStream()` supports both `stream.next_event(timeout_ms)` / `next(stream)`
+and `async for event in stream`. Do not read terminal events concurrently from
+multiple threads or streams.
 
 ### 4.8 Terminal control: cursor, size, title, modes
 
@@ -528,7 +531,23 @@ backend.resize(10, 2)
 print(backend.to_string().splitlines(), backend.cursor_visible, backend.cursor_position)
 ```
 
-> ⚠️ **Limitation:** `TestBackend` cannot render widgets for you (there is no `render_widget` on it, and `Terminal` is crossterm-only), so it is not a screenshot backend. For rendered-frame assertions use the pty capture below.
+`TestBackend.draw()` renders a frame in memory for widget assertions; use the
+pty capture below when the test must exercise real terminal output.
+
+For multiple frames, use a persistent terminal. It owns a copy of the backend;
+`completed.buffer` and `term.backend()` are snapshots:
+
+```python
+# runnable
+import pytatui as rt
+
+term = rt.Terminal.with_backend(rt.TestBackend(12, 1))
+completed = term.draw(lambda frame: frame.render_widget("hello", frame.area))
+assert completed.count == 0
+assert completed.buffer.get_string(0, 0, 5) == "hello"
+assert term.backend().buffer.get_string(0, 0, 5) == "hello"
+term.restore()
+```
 
 **C. pty screenshot capture (Linux/macOS; skipped on Windows)** — run the app in a pseudo-terminal, capture the bytes it writes, strip ANSI and assert on the visible text. Working implementation: `examples/agent_render_capture.py` (copy `capture()`/`visible_text()` into your test helper).
 
@@ -621,7 +640,8 @@ CI runs the full gate set on Linux x86_64/ARM64, Windows x86_64/ARM64 and macOS 
 **Writing tests for UI code:** keep all decisions in pure functions/state classes that return data (easy to test), and test the rendering layer separately:
 1. unit-test the state machine (no pytatui needed),
 2. unit-test widget construction/layout math with pytatui value classes (§4.12 A),
-3. assert frame output with pty capture (§4.12 C) for at least one "golden" frame.
+3. assert frame output with the headless backend (§4.12 B), and use pty capture
+   (§4.12 C) when testing real terminal control sequences.
 
 ---
 
@@ -629,7 +649,7 @@ CI runs the full gate set on Linux x86_64/ARM64, Windows x86_64/ARM64 and macOS 
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `RenderError: Unknown widget type: X` | widget not in the runtime dispatch list | use a supported widget (§3.3) or wrap in a supported container |
+| `RenderError: Unknown widget type: X` | object is neither a built-in widget nor a Python widget | use a supported widget (§3.3) or implement `render(area, buffer)` |
 | Nothing on screen / old frame | `draw` callback rendered only part of the UI | render the **whole** frame every tick |
 | `PanicException` from buffer ops | out-of-range index/width | check `buffer.area`; read only within bounds (`IndexError` is raised for `get_string` now, other areas may still assert) |
 | `RuntimeError`/panic: terminal used from another thread | `Terminal` is thread-affine | create/use it on the main thread; for asyncio use `AsyncTerminal` |
@@ -647,8 +667,8 @@ CI runs the full gate set on Linux x86_64/ARM64, Windows x86_64/ARM64 and macOS 
 | `from_hsl` gives unexpected hue | hue is degrees 0–360, saturation/lightness 0–1 (HSL); HSLuv is perceptual | `rt.Color.from_hsl(120, 1.0, 0.5)` → green |
 | Colors from `TAILWIND_*` compare strangely | some constants are `Palette`, not `Color` | use `rt.TAILWIND_SLATE.c500` to get a `Color` |
 | symbol constant arithmetic fails | some are `str`, some are `Set`/`list` | inspect with `type(rt.<NAME>)` (§4.10) |
-| `run_app` never returns | it loops until `on_key` returns `True` | return `True` from `on_key` for quit, or use `Terminal` directly |
-| Windows: `render capture` fails | no portable pty | use pure API tests; pty path is Linux/macOS-only |
+| `run_app` never returns | it loops until a callback requests exit | return `True` from `on_key` or `on_event`, or use `Terminal` directly |
+| Windows: `render capture` fails | no portable pty | use headless `TestBackend` rendering; pty capture is Linux/macOS-only |
 | `import pytatui` after `cargo build` fails | extension not copied/an installed wheel missing | use `maturin develop` or copy `target/debug/pytatui.{dll,so}` to `python/pytatui/_pytatui.pyd` |
 
 ---
@@ -671,22 +691,21 @@ Built-ins are used for argument validation (`ValueError`, `TypeError`, `IndexErr
 
 ## 9. Coverage & deliberate gaps
 
-**Bound:** the complete public surface of ratatui 0.30.2 + crossterm 0.29 (175 bindings: widgets, layout, text, buffer, symbols, palettes, events, terminal/cursor/style/clipboard/tty commands, backends, prompts, async helpers, canvas/chart/calendar). Audit and per-item status: `MISSING_BINDINGS.md`.
+PyTatui exposes widgets, layout, text, buffers, events, terminal commands,
+canvas, charts, calendars, and headless rendering. For missing functionality,
+Python adaptations, and disabled upstream features, consult `MISSING_BINDINGS.md`.
 
-**Intentionally not bound (not representable in Python):**
-* Rust traits: `Widget`, `StatefulWidget`, `WidgetRef`, `FrameExt`, `Backend`, `Stylize`, `Styled`, `BlockExt`, `CellEffect`, `Shape`, `DateStyler`, `CellWidth`, `ToLine`/`ToSpan`/`ToText`, `FromCrossterm`/`IntoCrossterm` — their behaviour is exposed as methods/duck typing instead.
-* Iterator/borrow internals (`iter`, `iter_mut`, `buffer_mut`, `get_frame`, `diff_iter`).
-* **Async `EventStream`**: the bound `EventStream` is a synchronous adapter (poll/read). True async iteration is available through `pytatui.app.AsyncTerminal`.
-* **Headless widget rendering / screenshot backend**: `TestBackend` cannot render widgets (no injection into `Terminal`), use pty capture (§4.12 C). This is the one known ergonomics gap; implementation would need a `TestBackend.render_widget(...)` API.
-* **No `termion`/`termwiz`/`termina` backends** — crossterm only, by design.
+Ratatui's Rust traits and borrowing APIs are adapted where practical rather
+than exposed literally. Termion, Termwiz, and Termina backends are intentionally
+unsupported; PyTatui uses Crossterm.
 
 ---
 
 ## 10. Versioning & stability
 
-* Semantic versioning; `1.0.0` is the first full-coverage release (upstream ratatui 0.30.2).
+* Semantic versioning; `1.0.0` targets upstream ratatui 0.30.2.
 * `pytatui.__version__` / `pytatui.__ratatui_version__` are always available.
-* Additive changes keep the existing API; upstream ratatui updates will bump the locked version and be tracked against `MISSING_BINDINGS.md`.
+* Compatibility changes and upstream-version tracking are documented in `MISSING_BINDINGS.md`.
 * Type stubs (`py.typed`) ship with the wheel, so IDE/agent type inference works from `import pytatui`.
 
 ---
@@ -707,7 +726,9 @@ Built-ins are used for argument validation (`ValueError`, `TypeError`, `IndexErr
 
 ## Complete API reference
 
-`import pytatui` re-exports all 393 names below; `pytatui.__version__ == "1.0.0"`.
+`import pytatui` re-exports the package API; `pytatui.__version__ == "1.0.0"`.
+This index is a snapshot and may omit additions or contain outdated signatures;
+use `python/pytatui/_pytatui.pyi` for current declarations.
 
 ### Module-level functions
 
@@ -755,7 +776,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `__exit__(self, *args: object) -> bool`
 - `area(self) -> Rect` — The current terminal area.
 - `clear(self) -> None`
-- `draw(self, draw_fn: Callable[[Frame], None]) -> None` — Render one frame with a callback.
+- `draw(self, draw_fn: Callable[[Frame], None]) -> CompletedFrame` — Render one frame with a callback.
 - `hide_cursor(self) -> None`
 - `insert_before(self, height: int, draw_fn: Callable[[Buffer], None]) -> None` — Insert `height` lines above an inline viewport.
 - `poll_event(self, timeout_ms: int = ...) -> KeyEvent | None` — Poll for a single key-press event.
@@ -970,11 +991,12 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `@staticmethod` `report_alternate_keys() -> KeyboardEnhancementFlags` — Report alternate keycodes in addition to the base keycode.
 - `@staticmethod` `report_event_types() -> KeyboardEnhancementFlags` — Report repeat and release events with their own `KeyEventKind`.
 
-#### `EventStream` — A blocking iterator over terminal events.
+#### `EventStream` — A synchronous or asynchronous iterator over terminal events.
 
 - `EventStream(self)-> None` (constructor)
 - `__iter__(self) -> EventStream`
 - `__next__(self) -> Event`
+- `__aiter__(self) -> AsyncIterator[Event]`
 - `next_event(self, timeout_ms: int | None = ...) -> Event | None` — Return the next event, or `None` when `timeout_ms` elapses first.
 
 #### `PushKeyboardEnhancementFlags` — Command pushing keyboard-protocol enhancement flags.
@@ -1690,7 +1712,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `resize(self, area: Rect) -> None` — Resize the buffer so its area becomes `area`.
 - `set_cell(self, x: int, y: int, cell: BufferCell) -> None` — Write `cell` at `(x, y)`. Raises `IndexError` when outside the area.
 - `set_line(self, x: int, y: int, line: object, max_width: int | None = ...) -> tuple[int, int]` — Write a line at `(x, y)`.
-- `set_span(self, x: int, y: int, span: Span) -> None` — Write a styled span at `(x, y)`.
+- `set_span(self, x: int, y: int, span: Span, max_width: int | None = None) -> tuple[int, int]` — Write a styled span and return its end coordinate.
 - `set_string(self, x: int, y: int, text: str, style: Style | None = ...) -> None` — Write a plain string at `(x, y)` using an optional style.
 - `set_stringn(self, x: int, y: int, text: str, width: int, style: Style | None = ...) -> tuple[int, int]` — Write at most `width` columns of `text` at `(x, y)`.
 - `set_style(self, area: Rect, style: Style) -> None` — Apply `style` to every cell in `area` (clipped to the buffer).
@@ -1712,7 +1734,7 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `set_fg(self, color: Color) -> None` — Set the foreground colour.
 - `set_skip(self, skip: bool) -> None` — Set the legacy `skip` flag (prefer `set_diff_option` with
 - `set_style(self, style: Style) -> None` — Apply a style: set colours that are defined and add/remove modifiers.
-- `set_symbol(self, symbol: str) -> None` — Set the displayed symbol (may be a multi-column grapheme cluster).
+- `set_symbol(self, symbol: str) -> BufferCell` — Set the displayed symbol (may be a multi-column grapheme cluster).
 - `@property` `skip(self) -> bool` — Whether this cell is flagged with the legacy `skip` flag.
 - `style(self) -> Style` — The cell's style (colours + modifiers).
 - `@property` `symbol(self) -> str` — The grapheme displayed in this cell (`" "` when unset).

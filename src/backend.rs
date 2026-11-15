@@ -15,8 +15,8 @@
 //!
 //! The upstream `Backend` trait itself cannot be ported 1:1 to Python; the
 //! `CrosstermBackend` class below exposes the useful duck-typed subset of it
-//! (`size`, `clear`, cursor control, `flush`, …). Borrow-handle methods
-//! (`writer`, `writer_mut`, `draw`) are Rust-only and intentionally omitted.
+//! (`size`, `clear`, cursor control, `flush`, …). Cell iterators are accepted
+//! as Python `(x, y, BufferCell)` sequences rather than Rust borrow handles.
 
 // PyO3's `from_py_object` opt-in generates a `clone()` for `#[pyclass]` wrappers;
 // clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
@@ -27,7 +27,7 @@
 
 use std::io::{self, Stdout};
 
-use pyo3::exceptions::{PyAssertionError, PyTypeError};
+use pyo3::exceptions::{PyAssertionError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use ratatui::backend::{
@@ -38,7 +38,7 @@ use ratatui::buffer::{Buffer as RBuffer, CellWidth};
 use ratatui::layout::{Rect as RRect, Size as RSize};
 use ratatui::text::Line as RLine;
 
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, BufferCell};
 use crate::errors::io_err_to_py;
 use crate::layout::{Position, Size};
 use crate::terminal::call_with_frame;
@@ -207,6 +207,112 @@ impl TestBackend {
             Ok(()) => Ok(()),
             Err(never) => match never {},
         }
+    }
+
+    /// Clear a region relative to the current cursor.
+    pub fn clear_region(&mut self, clear_type: &ClearType) -> PyResult<()> {
+        if clear_type.inner != RClearType::All
+            && !self
+                .inner
+                .buffer()
+                .area
+                .contains(self.inner.cursor_position())
+        {
+            return Err(PyIndexError::new_err(
+                "cursor is outside the backend buffer",
+            ));
+        }
+        self.inner
+            .clear_region(clear_type.inner)
+            .unwrap_or_else(|never| match never {});
+        Ok(())
+    }
+
+    /// Append line breaks, scrolling into the scrollback when necessary.
+    pub fn append_lines(&mut self, count: u16) -> PyResult<()> {
+        let area = self.inner.buffer().area;
+        if area.width == 0 || area.height == 0 {
+            return Err(PyValueError::new_err("backend must have a non-empty size"));
+        }
+        self.inner
+            .append_lines(count)
+            .unwrap_or_else(|never| match never {});
+        Ok(())
+    }
+
+    /// Write a sequence of `(x, y, BufferCell)` updates to the screen.
+    pub fn draw_cells(&mut self, cells: Vec<(u16, u16, BufferCell)>) -> PyResult<()> {
+        let area = self.inner.buffer().area;
+        if cells
+            .iter()
+            .any(|(x, y, _)| !area.contains(ratatui::layout::Position::new(*x, *y)))
+        {
+            return Err(PyIndexError::new_err("cell is outside the backend buffer"));
+        }
+        self.inner
+            .draw(cells.iter().map(|(x, y, cell)| (*x, *y, &cell.inner)))
+            .unwrap_or_else(|never| match never {});
+        Ok(())
+    }
+
+    /// The backend size in columns and rows.
+    pub fn size(&self) -> Size {
+        Size {
+            inner: self.inner.buffer().area.as_size(),
+        }
+    }
+
+    /// The backend window size in cells and simulated pixels.
+    pub fn window_size(&mut self) -> WindowSize {
+        WindowSize::from_inner(
+            self.inner
+                .window_size()
+                .unwrap_or_else(|never| match never {}),
+        )
+    }
+
+    /// Hide the cursor.
+    pub fn hide_cursor(&mut self) {
+        self.inner
+            .hide_cursor()
+            .unwrap_or_else(|never| match never {});
+    }
+
+    /// Show the cursor.
+    pub fn show_cursor(&mut self) {
+        self.inner
+            .show_cursor()
+            .unwrap_or_else(|never| match never {});
+    }
+
+    /// Query the cursor position.
+    pub fn query_cursor_position(&self) -> Position {
+        self.cursor_position()
+    }
+
+    /// Deprecated tuple-returning alias of `get_cursor_position`.
+    pub fn get_cursor(&self) -> (u16, u16) {
+        let position = self.inner.cursor_position();
+        (position.x, position.y)
+    }
+
+    /// Move the cursor without changing its visibility.
+    pub fn set_cursor_position(&mut self, position: &Position) {
+        self.inner
+            .set_cursor_position(position.inner)
+            .unwrap_or_else(|never| match never {});
+    }
+
+    /// Deprecated `(x, y)` alias of `set_cursor_position`.
+    pub fn set_cursor(&mut self, x: u16, y: u16) {
+        self.inner
+            .set_cursor_position((x, y))
+            .unwrap_or_else(|never| match never {});
+    }
+
+    /// Flush backend output (a no-op for the in-memory backend).
+    pub fn flush(&mut self) {
+        self.inner.flush().unwrap_or_else(|never| match never {});
     }
 
     /// Render one complete frame in memory using the same callback as Terminal.draw.
@@ -464,9 +570,8 @@ impl WindowSize {
 /// The crossterm backend writing to stdout.
 ///
 /// A thin, duck-typed view of ratatui's `CrosstermBackend<Stdout>`: it exposes
-/// the Python-relevant `Backend` operations. The `writer` / `writer_mut` /
-/// `draw` methods are Rust-only (borrow handles / cell iterators) and are not
-/// bound.
+/// the Python-relevant `Backend` operations. `draw_cells` accepts copied cells;
+/// Rust's `writer` / `writer_mut` borrow handles are not bound.
 #[pyclass(module = "pytatui")]
 #[derive(Debug)]
 pub struct CrosstermBackend {
@@ -514,6 +619,18 @@ impl CrosstermBackend {
             .map_err(io_err_to_py)
     }
 
+    /// Append line breaks at the current cursor position.
+    pub fn append_lines(&mut self, count: u16) -> PyResult<()> {
+        self.inner.append_lines(count).map_err(io_err_to_py)
+    }
+
+    /// Write a sequence of `(x, y, BufferCell)` updates.
+    pub fn draw_cells(&mut self, cells: Vec<(u16, u16, BufferCell)>) -> PyResult<()> {
+        self.inner
+            .draw(cells.iter().map(|(x, y, cell)| (*x, *y, &cell.inner)))
+            .map_err(io_err_to_py)
+    }
+
     /// Hide the cursor.
     pub fn hide_cursor(&mut self) -> PyResult<()> {
         self.inner.hide_cursor().map_err(io_err_to_py)
@@ -530,11 +647,22 @@ impl CrosstermBackend {
         Ok(Position { inner: position })
     }
 
+    /// Deprecated tuple-returning alias of `get_cursor_position`.
+    pub fn get_cursor(&mut self) -> PyResult<(u16, u16)> {
+        let position = self.inner.get_cursor_position().map_err(io_err_to_py)?;
+        Ok((position.x, position.y))
+    }
+
     /// Move the cursor to `position`.
     pub fn set_cursor_position(&mut self, position: &Position) -> PyResult<()> {
         self.inner
             .set_cursor_position(position.inner)
             .map_err(io_err_to_py)
+    }
+
+    /// Deprecated `(x, y)` alias of `set_cursor_position`.
+    pub fn set_cursor(&mut self, x: u16, y: u16) -> PyResult<()> {
+        self.inner.set_cursor_position((x, y)).map_err(io_err_to_py)
     }
 
     /// Flush buffered backend output.

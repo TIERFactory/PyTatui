@@ -1,13 +1,17 @@
 // src/widgets/gauge.rs
 //! Python bindings for `Gauge` and `LineGauge`.
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::Rect as RRect;
+use ratatui::style::Color as RColor;
 use ratatui::symbols::line;
+use ratatui::text::{Line as RLine, Span as RSpan};
 use ratatui::widgets::{Gauge as RGauge, LineGauge as RLineGauge};
 
 use crate::style::Style;
+use crate::symbols::LineSet;
 use crate::widgets::block::Block;
 
 /// A filled progress bar spanning the full area.
@@ -28,7 +32,7 @@ pub struct Gauge {
     percent: u16,
     style: Option<Style>,
     gauge_style: Option<Style>,
-    label: Option<String>,
+    label: Option<RSpan<'static>>,
     ratio: Option<f64>,
     use_unicode: bool,
 }
@@ -48,7 +52,7 @@ impl Gauge {
             g = g.gauge_style(s.inner);
         }
         if let Some(ref l) = self.label {
-            g = g.label(ratatui::text::Span::raw(l.clone()));
+            g = g.label(l.clone());
         }
         if self.use_unicode {
             g = g.use_unicode(true);
@@ -90,10 +94,13 @@ impl Gauge {
         g.ratio = None;
         g
     }
-    pub fn ratio(&self, ratio: f64) -> Gauge {
+    pub fn ratio(&self, ratio: f64) -> PyResult<Gauge> {
+        if ratio.is_nan() {
+            return Err(PyValueError::new_err("ratio must not be NaN"));
+        }
         let mut g = self.clone();
         g.ratio = Some(ratio.clamp(0.0, 1.0));
-        g
+        Ok(g)
     }
     pub fn style(&self, style: &Style) -> Gauge {
         let mut g = self.clone();
@@ -105,10 +112,10 @@ impl Gauge {
         g.gauge_style = Some(style.clone());
         g
     }
-    pub fn label(&self, label: &str) -> Gauge {
+    pub fn label(&self, label: &Bound<'_, PyAny>) -> PyResult<Gauge> {
         let mut g = self.clone();
-        g.label = Some(label.to_string());
-        g
+        g.label = Some(super::span_from_py(label)?);
+        Ok(g)
     }
     pub fn use_unicode(&self, v: bool) -> Gauge {
         let mut g = self.clone();
@@ -136,37 +143,22 @@ pub struct LineGauge {
     block: Option<Block>,
     ratio: f64,
     style: Option<Style>,
-    gauge_style: Option<Style>,
     filled_style: Option<Style>,
     unfilled_style: Option<Style>,
     filled_symbol: Option<String>,
     unfilled_symbol: Option<String>,
-    label: Option<String>,
-    line_set: String,
+    label: Option<RLine<'static>>,
 }
 
 impl LineGauge {
     pub(crate) fn to_ratatui(&self) -> RLineGauge<'_> {
-        let ls = match self.line_set.as_str() {
-            "double" => line::DOUBLE,
-            "thick" => line::THICK,
-            _ => line::NORMAL,
-        };
-        let mut g = RLineGauge::default()
-            .ratio(self.ratio.clamp(0.0, 1.0))
-            .filled_symbol(ls.horizontal)
-            .unfilled_symbol(line::NORMAL.horizontal);
+        let mut g = RLineGauge::default().ratio(self.ratio);
 
         if let Some(ref b) = self.block {
             g = g.block(b.to_ratatui());
         }
         if let Some(ref s) = self.style {
             g = g.style(s.inner);
-        }
-        // Legacy `gauge_style` maps onto the filled part (upstream deprecated
-        // `LineGauge::gauge_style` did the same via filled/unfilled colors).
-        if let Some(ref s) = self.gauge_style {
-            g = g.filled_style(s.inner);
         }
         if let Some(ref s) = self.filled_style {
             g = g.filled_style(s.inner);
@@ -181,7 +173,7 @@ impl LineGauge {
             g = g.unfilled_symbol(sym);
         }
         if let Some(ref l) = self.label {
-            g = g.label(ratatui::text::Span::raw(l.clone()));
+            g = g.label(l.clone());
         }
         g
     }
@@ -202,13 +194,11 @@ impl LineGauge {
             block: None,
             ratio: 0.0,
             style: None,
-            gauge_style: None,
             filled_style: None,
             unfilled_style: None,
             filled_symbol: None,
             unfilled_symbol: None,
             label: None,
-            line_set: "normal".into(),
         }
     }
     pub fn block(&self, block: &Block) -> LineGauge {
@@ -216,12 +206,15 @@ impl LineGauge {
         g.block = Some(block.clone());
         g
     }
-    pub fn ratio(&self, ratio: f64) -> LineGauge {
+    pub fn ratio(&self, ratio: f64) -> PyResult<LineGauge> {
+        if ratio.is_nan() {
+            return Err(PyValueError::new_err("ratio must not be NaN"));
+        }
         let mut g = self.clone();
         g.ratio = ratio.clamp(0.0, 1.0);
-        g
+        Ok(g)
     }
-    pub fn percent(&self, pct: u16) -> LineGauge {
+    pub fn percent(&self, pct: u16) -> PyResult<LineGauge> {
         self.ratio(pct as f64 / 100.0)
     }
     pub fn style(&self, style: &Style) -> LineGauge {
@@ -231,19 +224,44 @@ impl LineGauge {
     }
     pub fn gauge_style(&self, style: &Style) -> LineGauge {
         let mut g = self.clone();
-        g.gauge_style = Some(style.clone());
+        let value = style.inner;
+        g.filled_style = Some(Style {
+            inner: value
+                .fg(value.fg.unwrap_or(RColor::Reset))
+                .bg(RColor::Reset),
+        });
+        g.unfilled_style = Some(Style {
+            inner: value
+                .fg(value.bg.unwrap_or(RColor::Reset))
+                .bg(RColor::Reset),
+        });
         g
     }
-    pub fn label(&self, label: &str) -> LineGauge {
+    pub fn label(&self, label: &Bound<'_, PyAny>) -> PyResult<LineGauge> {
         let mut g = self.clone();
-        g.label = Some(label.to_string());
-        g
+        g.label = Some(super::line_from_py(label)?);
+        Ok(g)
     }
-    /// Line set: "normal" | "thick" | "double".
-    pub fn line_set(&self, name: &str) -> LineGauge {
+    /// Set both line symbols from a LineSet or "normal", "thick", "double".
+    pub fn line_set(&self, name: &Bound<'_, PyAny>) -> PyResult<LineGauge> {
+        let horizontal = if let Ok(set) = name.extract::<LineSet>() {
+            set.horizontal
+        } else if let Ok(name) = name.extract::<String>() {
+            match name.as_str() {
+                "double" => line::DOUBLE.horizontal,
+                "thick" => line::THICK.horizontal,
+                _ => line::NORMAL.horizontal,
+            }
+            .to_owned()
+        } else {
+            return Err(PyTypeError::new_err(
+                "line_set expects a LineSet or a string",
+            ));
+        };
         let mut g = self.clone();
-        g.line_set = name.to_string();
-        g
+        g.filled_symbol = Some(horizontal.clone());
+        g.unfilled_symbol = Some(horizontal);
+        Ok(g)
     }
     /// Symbol used for the filled part of the gauge.
     pub fn filled_symbol(&self, symbol: &str) -> LineGauge {

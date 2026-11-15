@@ -172,6 +172,19 @@ pub struct Scrollbar {
 }
 
 impl Scrollbar {
+    fn reset_visible_symbols(&mut self) {
+        self.thumb_symbol = None;
+        for symbol in [
+            &mut self.track_symbol,
+            &mut self.begin_symbol,
+            &mut self.end_symbol,
+        ] {
+            if matches!(&*symbol, Some(Some(_))) {
+                *symbol = None;
+            }
+        }
+    }
+
     pub(crate) fn to_ratatui(&self) -> RScrollbar<'_> {
         let mut s = RScrollbar::new(self.orientation.to_ratatui());
         if let Some(ref set) = self.symbol_set {
@@ -228,6 +241,8 @@ impl Scrollbar {
     pub fn orientation(&self, o: &ScrollbarOrientation) -> Scrollbar {
         let mut s = self.clone();
         s.orientation = o.clone();
+        s.symbol_set = None;
+        s.reset_visible_symbols();
         s
     }
     /// Set the orientation and the symbols for every part at once.
@@ -239,6 +254,7 @@ impl Scrollbar {
         let mut s = self.clone();
         s.orientation = o.clone();
         s.symbol_set = Some(symbols.clone());
+        s.reset_visible_symbols();
         s
     }
     /// Set the thumb symbol.
@@ -272,6 +288,7 @@ impl Scrollbar {
     pub fn symbols(&self, symbols: &ScrollbarSet) -> Scrollbar {
         let mut s = self.clone();
         s.symbol_set = Some(symbols.clone());
+        s.reset_visible_symbols();
         s
     }
     /// Apply one style to the track, thumb, begin and end parts.

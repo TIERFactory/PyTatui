@@ -4,7 +4,8 @@
 // clippy 1.99+ flags that generated clone for wrappers that also derive `Copy`.
 #![allow(clippy::clone_on_copy)]
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use ratatui::layout::{
     Columns as RColumns, Constraint as RConstraint, Direction as RDirection, Flex as RFlex,
@@ -12,8 +13,6 @@ use ratatui::layout::{
     Offset as ROffset, Position as RPosition, Positions as RPositions, Rect as RRect,
     Rows as RRows, Size as RSize, Spacing as RSpacing, VerticalAlignment as RVerticalAlignment,
 };
-
-use crate::errors::layout_err_to_py;
 
 // ─── Rect ─────────────────────────────────────────────────────────────────────
 
@@ -39,6 +38,13 @@ impl Rect {
             inner: RRect::new(x, y, width, height),
         }
     }
+
+    #[classattr]
+    const ZERO: Self = Self { inner: RRect::ZERO };
+    #[classattr]
+    const MIN: Self = Self { inner: RRect::MIN };
+    #[classattr]
+    const MAX: Self = Self { inner: RRect::MAX };
 
     #[getter]
     pub fn x(&self) -> u16 {
@@ -80,15 +86,42 @@ impl Rect {
         self.inner.is_empty()
     }
 
-    /// Return the rect shrunk by horizontal/vertical margins.
-    #[pyo3(signature = (horizontal=1, vertical=1))]
-    pub fn inner(&self, horizontal: u16, vertical: u16) -> Rect {
-        Rect {
-            inner: self.inner.inner(RMargin {
-                horizontal,
-                vertical,
-            }),
+    /// Shrink by a `Margin`, or by separate horizontal and vertical amounts.
+    #[pyo3(signature = (horizontal=None, vertical=None, *, margin=None))]
+    pub fn inner(
+        &self,
+        horizontal: Option<&Bound<'_, PyAny>>,
+        vertical: Option<u16>,
+        margin: Option<&Margin>,
+    ) -> PyResult<Rect> {
+        if let Some(margin) = margin {
+            if horizontal.is_some() || vertical.is_some() {
+                return Err(PyTypeError::new_err(
+                    "margin cannot be combined with horizontal or vertical",
+                ));
+            }
+            return Ok(Rect {
+                inner: self.inner.inner(margin.inner),
+            });
         }
+        let margin = match horizontal {
+            Some(value) => {
+                if let Ok(margin) = value.extract::<PyRef<'_, Margin>>() {
+                    if vertical.is_some() {
+                        return Err(PyTypeError::new_err(
+                            "vertical cannot be supplied with a Margin",
+                        ));
+                    }
+                    margin.inner
+                } else {
+                    RMargin::new(value.extract::<u16>()?, vertical.unwrap_or(1))
+                }
+            }
+            None => RMargin::new(1, vertical.unwrap_or(1)),
+        };
+        Ok(Rect {
+            inner: self.inner.inner(margin),
+        })
     }
 
     /// Return the rect grown by `margin` on every side.
@@ -148,6 +181,21 @@ impl Rect {
             .collect()
     }
 
+    /// Iterate over rows without first allocating a list.
+    pub fn iter_rows(&self) -> Rows {
+        Rows::new(self)
+    }
+
+    /// Iterate over columns without first allocating a list.
+    pub fn iter_columns(&self) -> Columns {
+        Columns::new(self)
+    }
+
+    /// Iterate over positions without first allocating a list.
+    pub fn iter_positions(&self) -> Positions {
+        Positions::new(self)
+    }
+
     /// The top-left corner of the rect as a `Position`.
     pub fn as_position(&self) -> Position {
         Position {
@@ -201,6 +249,9 @@ impl Rect {
     ///
     /// Equivalent to `layout.split(rect)`.
     pub fn layout_vec(&self, layout: &Layout) -> Vec<Rect> {
+        if layout.constraints.is_empty() {
+            return Vec::new();
+        }
         layout
             .to_ratatui()
             .split(self.inner)
@@ -249,6 +300,13 @@ impl Rect {
         }
     }
 
+    /// Return the upstream intersection, including its empty geometry.
+    pub fn intersection_rect(&self, other: &Rect) -> Rect {
+        Rect {
+            inner: self.inner.intersection(other.inner),
+        }
+    }
+
     pub fn union(&self, other: &Rect) -> Rect {
         Rect {
             inner: self.inner.union(other.inner),
@@ -263,6 +321,17 @@ impl Rect {
     }
     fn __eq__(&self, other: &Rect) -> bool {
         self.inner == other.inner
+    }
+    fn __add__(&self, offset: &Offset) -> Rect {
+        self.offset(offset)
+    }
+    fn __radd__(&self, offset: &Offset) -> Rect {
+        self.offset(offset)
+    }
+    fn __sub__(&self, offset: &Offset) -> Rect {
+        Rect {
+            inner: self.inner - offset.inner,
+        }
     }
 }
 
@@ -390,8 +459,37 @@ impl Constraint {
             .collect()
     }
 
+    /// The constraint variant, in lowercase.
+    #[getter]
+    pub fn kind(&self) -> &'static str {
+        match self.inner {
+            RConstraint::Length(_) => "length",
+            RConstraint::Percentage(_) => "percentage",
+            RConstraint::Fill(_) => "fill",
+            RConstraint::Min(_) => "min",
+            RConstraint::Max(_) => "max",
+            RConstraint::Ratio(_, _) => "ratio",
+        }
+    }
+
+    /// The amount, or `(numerator, denominator)` for a ratio.
+    #[getter]
+    pub fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.inner {
+            RConstraint::Length(n)
+            | RConstraint::Percentage(n)
+            | RConstraint::Fill(n)
+            | RConstraint::Min(n)
+            | RConstraint::Max(n) => n.into_py_any(py),
+            RConstraint::Ratio(numerator, denominator) => (numerator, denominator).into_py_any(py),
+        }
+    }
+
     fn __repr__(&self) -> String {
         format!("Constraint({:?})", self.inner)
+    }
+    fn __eq__(&self, other: &Constraint) -> bool {
+        self.inner == other.inner
     }
 }
 
@@ -597,6 +695,19 @@ impl Offset {
         }
     }
 
+    #[classattr]
+    const ZERO: Self = Self {
+        inner: ROffset::ZERO,
+    };
+    #[classattr]
+    const MIN: Self = Self {
+        inner: ROffset::MIN,
+    };
+    #[classattr]
+    const MAX: Self = Self {
+        inner: ROffset::MAX,
+    };
+
     /// Horizontal movement (positive moves right).
     #[getter]
     pub fn x(&self) -> i32 {
@@ -613,6 +724,21 @@ impl Offset {
     }
     fn __eq__(&self, other: &Offset) -> bool {
         self.inner == other.inner
+    }
+    fn __neg__(&self) -> PyResult<Offset> {
+        let x = self
+            .inner
+            .x
+            .checked_neg()
+            .ok_or_else(|| PyOverflowError::new_err("offset component cannot be negated"))?;
+        let y = self
+            .inner
+            .y
+            .checked_neg()
+            .ok_or_else(|| PyOverflowError::new_err("offset component cannot be negated"))?;
+        Ok(Offset {
+            inner: ROffset::new(x, y),
+        })
     }
 }
 
@@ -632,6 +758,19 @@ impl Position {
             inner: RPosition::new(x, y),
         }
     }
+
+    #[classattr]
+    const ORIGIN: Self = Self {
+        inner: RPosition::ORIGIN,
+    };
+    #[classattr]
+    const MIN: Self = Self {
+        inner: RPosition::MIN,
+    };
+    #[classattr]
+    const MAX: Self = Self {
+        inner: RPosition::MAX,
+    };
 
     /// The x coordinate (column).
     #[getter]
@@ -657,6 +796,17 @@ impl Position {
     fn __eq__(&self, other: &Position) -> bool {
         self.inner == other.inner
     }
+    fn __add__(&self, offset: &Offset) -> Position {
+        self.offset(offset)
+    }
+    fn __radd__(&self, offset: &Offset) -> Position {
+        self.offset(offset)
+    }
+    fn __sub__(&self, offset: &Offset) -> Position {
+        Position {
+            inner: self.inner - offset.inner,
+        }
+    }
 }
 
 /// A width/height pair in terminal cells.
@@ -675,6 +825,13 @@ impl Size {
             inner: RSize::new(width, height),
         }
     }
+
+    #[classattr]
+    const ZERO: Self = Self { inner: RSize::ZERO };
+    #[classattr]
+    const MIN: Self = Self { inner: RSize::MIN };
+    #[classattr]
+    const MAX: Self = Self { inner: RSize::MAX };
 
     /// The zero size.
     #[staticmethod]
@@ -772,11 +929,12 @@ impl Spacing {
 
 // ─── Columns / Rows / Positions ───────────────────────────────────────────────
 
-/// Iterator-like helper yielding one `Rect` of width 1 per column.
+/// Lazy iterator yielding one `Rect` of width 1 per column.
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Columns {
     pub(crate) inner: RRect,
+    index: usize,
 }
 
 #[pymethods]
@@ -784,10 +942,13 @@ impl Columns {
     /// Build a column iterator view over `rect`.
     #[new]
     pub fn new(rect: &Rect) -> Self {
-        Self { inner: rect.inner }
+        Self {
+            inner: rect.inner,
+            index: 0,
+        }
     }
 
-    /// Collect every column in the rectangle into a list (left to right).
+    /// Collect every column, independent of the current iterator position.
     pub fn to_list(&self) -> Vec<Rect> {
         RColumns::new(self.inner)
             .map(|r| Rect { inner: r })
@@ -795,7 +956,25 @@ impl Columns {
     }
 
     fn __len__(&self) -> usize {
-        self.inner.width as usize
+        self.inner.width as usize - self.index
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self) -> Option<Rect> {
+        if self.index >= self.inner.width as usize {
+            return None;
+        }
+        let column = RRect::new(
+            self.inner.x + self.index as u16,
+            self.inner.y,
+            1,
+            self.inner.height,
+        );
+        self.index += 1;
+        Some(Rect { inner: column })
     }
 
     fn __repr__(&self) -> String {
@@ -803,11 +982,12 @@ impl Columns {
     }
 }
 
-/// Iterator-like helper yielding one `Rect` of height 1 per row.
+/// Lazy iterator yielding one `Rect` of height 1 per row.
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Rows {
     pub(crate) inner: RRect,
+    index: usize,
 }
 
 #[pymethods]
@@ -815,16 +995,37 @@ impl Rows {
     /// Build a row iterator view over `rect`.
     #[new]
     pub fn new(rect: &Rect) -> Self {
-        Self { inner: rect.inner }
+        Self {
+            inner: rect.inner,
+            index: 0,
+        }
     }
 
-    /// Collect every row in the rectangle into a list (top to bottom).
+    /// Collect every row, independent of the current iterator position.
     pub fn to_list(&self) -> Vec<Rect> {
         RRows::new(self.inner).map(|r| Rect { inner: r }).collect()
     }
 
     fn __len__(&self) -> usize {
-        self.inner.height as usize
+        self.inner.height as usize - self.index
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self) -> Option<Rect> {
+        if self.index >= self.inner.height as usize {
+            return None;
+        }
+        let row = RRect::new(
+            self.inner.x,
+            self.inner.y + self.index as u16,
+            self.inner.width,
+            1,
+        );
+        self.index += 1;
+        Some(Rect { inner: row })
     }
 
     fn __repr__(&self) -> String {
@@ -832,11 +1033,12 @@ impl Rows {
     }
 }
 
-/// Iterator-like helper yielding every cell `Position` in a rectangle.
+/// Lazy iterator yielding every cell `Position` in a rectangle.
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Positions {
     pub(crate) inner: RRect,
+    index: usize,
 }
 
 #[pymethods]
@@ -844,10 +1046,13 @@ impl Positions {
     /// Build a position iterator view over `rect`.
     #[new]
     pub fn new(rect: &Rect) -> Self {
-        Self { inner: rect.inner }
+        Self {
+            inner: rect.inner,
+            index: 0,
+        }
     }
 
-    /// Collect every position into a list (row-major order).
+    /// Collect every position, independent of the current iterator position.
     pub fn to_list(&self) -> Vec<Position> {
         RPositions::new(self.inner)
             .map(|p| Position { inner: p })
@@ -855,7 +1060,24 @@ impl Positions {
     }
 
     fn __len__(&self) -> usize {
-        self.inner.area() as usize
+        self.inner.area() as usize - self.index
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self) -> Option<Position> {
+        if self.index >= self.inner.area() as usize {
+            return None;
+        }
+        let width = self.inner.width as usize;
+        let position = RPosition::new(
+            self.inner.x + (self.index % width) as u16,
+            self.inner.y + (self.index / width) as u16,
+        );
+        self.index += 1;
+        Some(Position { inner: position })
     }
 
     fn __repr__(&self) -> String {
@@ -894,7 +1116,17 @@ pub struct Layout {
 
 impl Default for Layout {
     fn default() -> Self {
-        Self::new()
+        Self {
+            constraints: vec![],
+            direction: Direction::Vertical,
+            margin: 0,
+            horizontal_margin: None,
+            vertical_margin: None,
+            spacing: 0,
+            spacing_value: None,
+            flex: "start".into(),
+            flex_value: None,
+        }
     }
 }
 
@@ -944,65 +1176,87 @@ fn constraint_arg(obj: &Bound<'_, PyAny>) -> PyResult<RConstraint> {
     if let Ok(constraint) = obj.extract::<PyRef<'_, Constraint>>() {
         return Ok(constraint.inner);
     }
-    if let Ok(length) = obj.extract::<u16>() {
-        return Ok(RConstraint::Length(length));
+    match obj.extract::<u16>() {
+        Ok(length) => return Ok(RConstraint::Length(length)),
+        Err(err) if err.is_instance_of::<PyOverflowError>(obj.py()) => return Err(err),
+        Err(_) => {}
     }
     Err(PyTypeError::new_err(
         "expected a Constraint or an int (treated as Constraint.length)",
     ))
 }
 
+fn constraints_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Constraint>> {
+    obj.try_iter()?
+        .map(|item| {
+            Ok(Constraint {
+                inner: constraint_arg(&item?)?,
+            })
+        })
+        .collect()
+}
+
 #[pymethods]
 impl Layout {
     #[new]
-    pub fn new() -> Self {
-        Self {
-            constraints: vec![],
-            direction: Direction::Vertical,
-            margin: 0,
-            horizontal_margin: None,
-            vertical_margin: None,
-            spacing: 0,
-            spacing_value: None,
-            flex: "start".into(),
-            flex_value: None,
-        }
+    #[pyo3(signature = (direction=None, constraints=None))]
+    pub fn new(
+        direction: Option<Direction>,
+        constraints: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            direction: direction.unwrap_or(Direction::Vertical),
+            constraints: match constraints {
+                Some(values) => constraints_arg(values)?,
+                None => Vec::new(),
+            },
+            ..Self::default()
+        })
     }
 
     /// Create a vertical layout with the given constraints.
     #[staticmethod]
-    pub fn vertical(constraints: Vec<PyRef<Constraint>>) -> Layout {
-        Layout {
-            constraints: constraints.iter().map(|c| (**c).clone()).collect(),
+    pub fn vertical(constraints: &Bound<'_, PyAny>) -> PyResult<Layout> {
+        Ok(Layout {
+            constraints: constraints_arg(constraints)?,
             direction: Direction::Vertical,
-            ..Layout::new()
-        }
+            ..Layout::default()
+        })
     }
 
     /// Create a horizontal layout with the given constraints.
     #[staticmethod]
-    pub fn horizontal(constraints: Vec<PyRef<Constraint>>) -> Layout {
-        Layout {
-            constraints: constraints.iter().map(|c| (**c).clone()).collect(),
+    pub fn horizontal(constraints: &Bound<'_, PyAny>) -> PyResult<Layout> {
+        Ok(Layout {
+            constraints: constraints_arg(constraints)?,
             direction: Direction::Horizontal,
-            ..Layout::new()
-        }
+            ..Layout::default()
+        })
     }
 
-    pub fn constraints(&self, constraints: Vec<PyRef<Constraint>>) -> Layout {
+    pub fn constraints(&self, constraints: &Bound<'_, PyAny>) -> PyResult<Layout> {
         let mut l = self.clone();
-        l.constraints = constraints.iter().map(|c| (**c).clone()).collect();
-        l
+        l.constraints = constraints_arg(constraints)?;
+        Ok(l)
     }
     pub fn direction(&self, direction: &Direction) -> Layout {
         let mut l = self.clone();
         l.direction = direction.clone();
         l
     }
-    pub fn margin(&self, margin: u16) -> Layout {
+    /// Set both margins using an int, or set them separately with a `Margin`.
+    pub fn margin(&self, margin: &Bound<'_, PyAny>) -> PyResult<Layout> {
         let mut l = self.clone();
-        l.margin = margin;
-        l
+        if let Ok(value) = margin.extract::<PyRef<'_, Margin>>() {
+            l.margin = 0;
+            l.horizontal_margin = Some(value.inner.horizontal);
+            l.vertical_margin = Some(value.inner.vertical);
+        } else {
+            l.margin = margin.extract::<u16>()?;
+            l.horizontal_margin = None;
+            l.vertical_margin = None;
+        }
+        Ok(l)
     }
     /// Set the horizontal margin (overrides `margin` for the left/right sides).
     pub fn horizontal_margin(&self, horizontal: u16) -> Layout {
@@ -1016,22 +1270,40 @@ impl Layout {
         l.vertical_margin = Some(vertical);
         l
     }
-    /// Set the spacing between segments (an `int` gap or a `Spacing` value).
+    /// Set the gap (positive int), overlap (negative int), or `Spacing`.
+    ///
+    /// Magnitudes above 32767 are rejected because the upstream solver uses i16.
     pub fn spacing(&self, spacing: &Bound<'_, PyAny>) -> PyResult<Layout> {
         if let Ok(value) = spacing.extract::<PyRef<'_, Spacing>>() {
+            if value.value() > i16::MAX as u16 {
+                return Err(PyValueError::new_err(
+                    "spacing magnitude must not exceed 32767",
+                ));
+            }
             let mut l = self.clone();
             l.spacing_value = Some((*value).clone());
             return Ok(l);
         }
-        if let Ok(gap) = spacing.extract::<u16>() {
-            let mut l = self.clone();
-            l.spacing = gap;
-            l.spacing_value = None;
-            return Ok(l);
+        let gap = spacing.extract::<i64>().map_err(|err| {
+            if err.is_instance_of::<PyTypeError>(spacing.py()) {
+                PyTypeError::new_err("spacing must be an int or a Spacing value")
+            } else {
+                err
+            }
+        })?;
+        if !(-32767..=32767).contains(&gap) {
+            return Err(PyValueError::new_err(
+                "spacing magnitude must not exceed 32767",
+            ));
         }
-        Err(PyValueError::new_err(
-            "spacing must be an int or a Spacing value",
-        ))
+        let mut l = self.clone();
+        l.spacing = 0;
+        l.spacing_value = Some(if gap < 0 {
+            Spacing::overlap((-gap) as u16)
+        } else {
+            Spacing::space(gap as u16)
+        });
+        Ok(l)
     }
     /// Flex mode: "start" | "end" | "center" | "space_between" | "space_around".
     pub fn flex_mode(&self, mode: &str) -> Layout {
@@ -1050,7 +1322,7 @@ impl Layout {
     /// Split `area` and return a list of `Rect` — one per constraint.
     pub fn split(&self, area: &Rect) -> PyResult<Vec<Rect>> {
         if self.constraints.is_empty() {
-            return Err(layout_err_to_py("No constraints set on Layout"));
+            return Ok(Vec::new());
         }
         Ok(self
             .to_ratatui()
@@ -1066,7 +1338,16 @@ impl Layout {
     /// segment, one between each pair, and one after the last.
     pub fn split_with_spacers(&self, area: &Rect) -> PyResult<(Vec<Rect>, Vec<Rect>)> {
         if self.constraints.is_empty() {
-            return Err(layout_err_to_py("No constraints set on Layout"));
+            let margin = RMargin::new(
+                self.horizontal_margin.unwrap_or(self.margin),
+                self.vertical_margin.unwrap_or(self.margin),
+            );
+            return Ok((
+                Vec::new(),
+                vec![Rect {
+                    inner: area.inner.inner(margin),
+                }],
+            ));
         }
         let (areas, spacers) = self.to_ratatui().split_with_spacers(area.inner);
         Ok((

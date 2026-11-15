@@ -15,6 +15,7 @@
 use std::io;
 use std::time::Duration;
 
+use crossterm::Command;
 use crossterm::event::{
     DisableBracketedPaste as CtDisableBracketedPaste, DisableFocusChange as CtDisableFocusChange,
     DisableMouseCapture as CtDisableMouseCapture, EnableBracketedPaste as CtEnableBracketedPaste,
@@ -28,6 +29,7 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags as CtPushKeyboardEnhancementFlags, poll as ct_poll,
     read as ct_read,
 };
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use crate::errors::io_err_to_py;
@@ -67,6 +69,28 @@ impl KeyModifiers {
     #[staticmethod]
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Create flags from raw bits, returning `None` for unknown bits.
+    #[staticmethod]
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        CtKeyModifiers::from_bits(bits).map(|inner| Self { inner })
+    }
+
+    /// Create flags while preserving unknown bits.
+    #[staticmethod]
+    pub fn from_bits_retain(bits: u8) -> Self {
+        Self {
+            inner: CtKeyModifiers::from_bits_retain(bits),
+        }
+    }
+
+    /// Create flags while discarding unknown bits.
+    #[staticmethod]
+    pub fn from_bits_truncate(bits: u8) -> Self {
+        Self {
+            inner: CtKeyModifiers::from_bits_truncate(bits),
+        }
     }
 
     /// Shift held.
@@ -159,6 +183,16 @@ impl KeyModifiers {
         }
     }
 
+    pub fn __invert__(&self) -> KeyModifiers {
+        KeyModifiers { inner: !self.inner }
+    }
+
+    pub fn __sub__(&self, other: &KeyModifiers) -> KeyModifiers {
+        KeyModifiers {
+            inner: self.inner - other.inner,
+        }
+    }
+
     fn __eq__(&self, other: &KeyModifiers) -> bool {
         self.inner == other.inner
     }
@@ -204,6 +238,28 @@ impl KeyEventState {
     #[staticmethod]
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Create flags from raw bits, returning `None` for unknown bits.
+    #[staticmethod]
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        CtKeyEventState::from_bits(bits).map(|inner| Self { inner })
+    }
+
+    /// Create flags while preserving unknown bits.
+    #[staticmethod]
+    pub fn from_bits_retain(bits: u8) -> Self {
+        Self {
+            inner: CtKeyEventState::from_bits_retain(bits),
+        }
+    }
+
+    /// Create flags while discarding unknown bits.
+    #[staticmethod]
+    pub fn from_bits_truncate(bits: u8) -> Self {
+        Self {
+            inner: CtKeyEventState::from_bits_truncate(bits),
+        }
     }
 
     /// The key event originates from the keypad.
@@ -268,6 +324,16 @@ impl KeyEventState {
     pub fn __xor__(&self, other: &KeyEventState) -> KeyEventState {
         KeyEventState {
             inner: self.inner ^ other.inner,
+        }
+    }
+
+    pub fn __invert__(&self) -> KeyEventState {
+        KeyEventState { inner: !self.inner }
+    }
+
+    pub fn __sub__(&self, other: &KeyEventState) -> KeyEventState {
+        KeyEventState {
+            inner: self.inner - other.inner,
         }
     }
 
@@ -1067,6 +1133,28 @@ impl KeyboardEnhancementFlags {
         Self::default()
     }
 
+    /// Create flags from raw bits, returning `None` for unknown bits.
+    #[staticmethod]
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        CtKeyboardEnhancementFlags::from_bits(bits).map(|inner| Self { inner })
+    }
+
+    /// Create flags while preserving unknown bits.
+    #[staticmethod]
+    pub fn from_bits_retain(bits: u8) -> Self {
+        Self {
+            inner: CtKeyboardEnhancementFlags::from_bits_retain(bits),
+        }
+    }
+
+    /// Create flags while discarding unknown bits.
+    #[staticmethod]
+    pub fn from_bits_truncate(bits: u8) -> Self {
+        Self {
+            inner: CtKeyboardEnhancementFlags::from_bits_truncate(bits),
+        }
+    }
+
     /// Report Escape and modified keys using CSI-u sequences.
     #[staticmethod]
     pub fn disambiguate_escape_codes() -> Self {
@@ -1104,6 +1192,11 @@ impl KeyboardEnhancementFlags {
         self.inner.contains(other.inner)
     }
 
+    /// Test whether any flag in `other` is also set.
+    pub fn intersects(&self, other: &KeyboardEnhancementFlags) -> bool {
+        self.inner.intersects(other.inner)
+    }
+
     /// `True` when no flag is set.
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
@@ -1132,6 +1225,16 @@ impl KeyboardEnhancementFlags {
     pub fn __xor__(&self, other: &KeyboardEnhancementFlags) -> KeyboardEnhancementFlags {
         KeyboardEnhancementFlags {
             inner: self.inner ^ other.inner,
+        }
+    }
+
+    pub fn __invert__(&self) -> KeyboardEnhancementFlags {
+        KeyboardEnhancementFlags { inner: !self.inner }
+    }
+
+    pub fn __sub__(&self, other: &KeyboardEnhancementFlags) -> KeyboardEnhancementFlags {
+        KeyboardEnhancementFlags {
+            inner: self.inner - other.inner,
         }
     }
 
@@ -1251,6 +1354,13 @@ impl PushKeyboardEnhancementFlags {
         }
     }
 
+    #[getter]
+    pub fn flags(&self) -> KeyboardEnhancementFlags {
+        KeyboardEnhancementFlags {
+            inner: self.inner.0,
+        }
+    }
+
     /// Write the command to stdout and flush it immediately.
     pub fn execute(&self) -> PyResult<()> {
         crossterm::execute!(io::stdout(), &self.inner).map_err(io_err_to_py)
@@ -1264,6 +1374,34 @@ impl PushKeyboardEnhancementFlags {
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
     }
+}
+
+/// Serialize event-mode commands for the shared command writer helpers.
+pub(crate) fn event_command_ansi(command: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    macro_rules! try_commands {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                if let Ok(command) = command.extract::<PyRef<'_, $ty>>() {
+                    let mut output = String::new();
+                    command.inner.write_ansi(&mut output).map_err(|err| {
+                        PyRuntimeError::new_err(format!("failed to format command: {err}"))
+                    })?;
+                    return Ok(Some(output));
+                }
+            )*
+        };
+    }
+    try_commands!(
+        EnableMouseCapture,
+        DisableMouseCapture,
+        EnableBracketedPaste,
+        DisableBracketedPaste,
+        EnableFocusChange,
+        DisableFocusChange,
+        PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    );
+    Ok(None)
 }
 
 // ─── Event ────────────────────────────────────────────────────────────────────
@@ -1343,6 +1481,24 @@ impl PyEvent {
         Self {
             inner: CtEvent::Key(CtKeyEvent::new_with_kind_and_state(
                 code.inner, modifiers, kind, state,
+            )),
+        }
+    }
+
+    /// Wrap an existing key event without losing its kind, state, or modifiers.
+    #[staticmethod]
+    pub fn from_key_event(event: &PyKeyEvent) -> Self {
+        let kind = match event.kind.as_str() {
+            "release" => CtKeyEventKind::Release,
+            "repeat" => CtKeyEventKind::Repeat,
+            _ => CtKeyEventKind::Press,
+        };
+        Self {
+            inner: CtEvent::Key(CtKeyEvent::new_with_kind_and_state(
+                event.key_code().inner,
+                event.modifiers().inner,
+                kind,
+                event.state,
             )),
         }
     }
@@ -1472,7 +1628,7 @@ pub fn read(py: Python<'_>) -> PyResult<PyEvent> {
 
 // ─── Event stream ────────────────────────────────────────────────────────────
 
-/// A blocking iterator over terminal events.
+/// A synchronous and asynchronous iterator over terminal events.
 ///
 /// Mirrors crossterm's `EventStream` (which this build cannot expose directly
 /// because crossterm's optional `event-stream` feature is not enabled) on top
@@ -1487,8 +1643,8 @@ pub fn read(py: Python<'_>) -> PyResult<PyEvent> {
 /// ```
 ///
 /// `next_event(0)` polls without blocking, while `next_event()` waits for the
-/// next event. Asyncio programs should use `pytatui.app.AsyncTerminal`
-/// instead, whose `events()` helper polls without blocking the event loop.
+/// next event. `async for` uses nonblocking polling on the asyncio thread.
+/// As with crossterm, event reads must not be concurrent across threads.
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EventStream;
@@ -1523,6 +1679,15 @@ impl EventStream {
     /// Return `self` — the stream is its own iterator.
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
+    }
+
+    fn __aiter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let stream = Py::new(py, *self)?;
+        Ok(py
+            .import("pytatui.app")?
+            .getattr("_AsyncEventStream")?
+            .call1((stream,))?
+            .unbind())
     }
 
     /// Block until the next event arrives and return it (iterator protocol).

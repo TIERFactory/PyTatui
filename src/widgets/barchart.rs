@@ -7,8 +7,8 @@
 //!   Our code creates `Line::from(string)` explicitly — that still compiles.
 //! - `Bar::text_value()` now accepts `Into<Cow<'static, str>>` — unchanged for us.
 //! - `Bar` now implements `Styled`.
-//! - New constructors: `Bar::new(label, value)`, `BarGroup::new(label, bars)`,
-//!   `BarChart::grouped(groups)`, `BarChart::vertical(groups)`, etc.
+//! - Constructors include `Bar::new(value)`, `BarGroup::new(bars)`,
+//!   `BarChart::new(bars)` and `BarChart::grouped(groups)`.
 
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
@@ -34,7 +34,7 @@ use crate::widgets::block::Block;
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Bar {
-    label: Option<String>,
+    label: Option<RLine<'static>>,
     value: u64,
     style: Option<Style>,
     value_style: Option<Style>,
@@ -45,9 +45,7 @@ impl Bar {
     pub(crate) fn to_ratatui(&self) -> RBar<'static> {
         let mut b = RBar::default().value(self.value);
         if let Some(ref l) = self.label {
-            // ratatui 0.30: label() accepts Into<Line<'a>>.
-            // RLine implements Into<Line> so this is fine.
-            b = b.label(RLine::from(l.clone()));
+            b = b.label(l.clone());
         }
         if let Some(ref s) = self.style {
             b = b.style(s.inner);
@@ -67,26 +65,20 @@ impl Bar {
 impl Bar {
     #[new]
     #[pyo3(signature = (value, label=None))]
-    pub fn new(value: u64, label: Option<String>) -> Self {
-        Self {
-            label,
+    pub fn new(value: u64, label: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        Ok(Self {
+            label: label.map(super::line_from_py).transpose()?,
             value,
             style: None,
             value_style: None,
             text_value: None,
-        }
+        })
     }
 
     /// Create a bar with a label (upstream `Bar::with_label`).
     #[staticmethod]
-    pub fn with_label(label: &str, value: u64) -> Self {
-        Self {
-            label: Some(label.to_string()),
-            value,
-            style: None,
-            value_style: None,
-            text_value: None,
-        }
+    pub fn with_label(label: &Bound<'_, PyAny>, value: u64) -> PyResult<Self> {
+        Self::new(value, Some(label))
     }
 
     /// Set the value displayed inside the bar.
@@ -96,10 +88,10 @@ impl Bar {
         b
     }
     /// Set the label drawn under (or inside) the bar.
-    pub fn label(&self, label: &str) -> Bar {
+    pub fn label(&self, label: &Bound<'_, PyAny>) -> PyResult<Bar> {
         let mut b = self.clone();
-        b.label = Some(label.to_string());
-        b
+        b.label = Some(super::line_from_py(label)?);
+        Ok(b)
     }
     pub fn style(&self, style: &Style) -> Bar {
         let mut b = self.clone();
@@ -133,7 +125,7 @@ impl Bar {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct BarGroup {
-    label: Option<String>,
+    label: Option<RLine<'static>>,
     bars: Vec<Bar>,
 }
 
@@ -142,7 +134,7 @@ impl BarGroup {
         let bars: Vec<RBar<'static>> = self.bars.iter().map(|b| b.to_ratatui()).collect();
         let mut g = RBarGroup::default().bars(&bars);
         if let Some(ref l) = self.label {
-            g = g.label(RLine::from(l.clone()));
+            g = g.label(l.clone());
         }
         g
     }
@@ -152,27 +144,24 @@ impl BarGroup {
 impl BarGroup {
     #[new]
     #[pyo3(signature = (bars, label=None))]
-    pub fn new(bars: Vec<PyRef<Bar>>, label: Option<String>) -> Self {
-        Self {
-            label,
+    pub fn new(bars: Vec<PyRef<Bar>>, label: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        Ok(Self {
+            label: label.map(super::line_from_py).transpose()?,
             bars: bars.iter().map(|b| (**b).clone()).collect(),
-        }
+        })
     }
 
     /// Create a labelled group (upstream `BarGroup::with_label`).
     #[staticmethod]
-    pub fn with_label(label: &str, bars: Vec<PyRef<Bar>>) -> Self {
-        Self {
-            label: Some(label.to_string()),
-            bars: bars.iter().map(|b| (**b).clone()).collect(),
-        }
+    pub fn with_label(label: &Bound<'_, PyAny>, bars: Vec<PyRef<Bar>>) -> PyResult<Self> {
+        Self::new(bars, Some(label))
     }
 
     /// Set the group label.
-    pub fn label(&self, label: &str) -> BarGroup {
+    pub fn label(&self, label: &Bound<'_, PyAny>) -> PyResult<BarGroup> {
         let mut g = self.clone();
-        g.label = Some(label.to_string());
-        g
+        g.label = Some(super::line_from_py(label)?);
+        Ok(g)
     }
 
     /// Replace the bars of the group.
@@ -266,7 +255,7 @@ impl BarChart {
 impl BarChart {
     /// Build a one-group chart; empty bar lists produce an empty chart.
     pub(crate) fn single_group(bars: Vec<PyRef<Bar>>, direction: Direction) -> Self {
-        let mut c = Self::new();
+        let mut c = Self::new(None);
         c.direction = direction;
         if !bars.is_empty() {
             c.data.push(BarGroup {
@@ -286,13 +275,23 @@ impl BarChart {
 #[pymethods]
 impl BarChart {
     #[new]
-    pub fn new() -> Self {
+    #[pyo3(signature = (bars=None))]
+    pub fn new(bars: Option<Vec<PyRef<Bar>>>) -> Self {
+        let bars: Vec<Bar> = bars
+            .unwrap_or_default()
+            .iter()
+            .map(|b| (**b).clone())
+            .collect();
         Self {
-            data: vec![],
+            data: if bars.is_empty() {
+                vec![]
+            } else {
+                vec![BarGroup { label: None, bars }]
+            },
             block: None,
-            bar_width: 3,
+            bar_width: 1,
             bar_gap: 1,
-            group_gap: 3,
+            group_gap: 0,
             bar_set: None,
             max: None,
             style: None,
@@ -318,7 +317,7 @@ impl BarChart {
     /// A chart made of pre-built `BarGroup`s (upstream `BarChart::grouped`).
     #[staticmethod]
     pub fn grouped(groups: Vec<PyRef<BarGroup>>) -> Self {
-        let mut c = Self::new();
+        let mut c = Self::new(None);
         c.data = groups
             .iter()
             .map(|g| (**g).clone())

@@ -4,12 +4,14 @@ use ratatui::Frame as RFrame;
 use ratatui::layout::Alignment as RAlignment;
 use ratatui::layout::Rect as RRect;
 use ratatui::symbols::Marker as RMarker;
+use ratatui::text::Line as RLine;
 use ratatui::widgets::{
     Axis as RAxis, Chart as RChart, Dataset as RDataset, GraphType as RGraphType,
     LegendPosition as RLegendPosition,
 };
 
-use crate::layout::Constraint;
+use crate::canvas::line_from_py;
+use crate::layout::{Alignment, Constraint, HorizontalAlignment};
 use crate::style::Style;
 use crate::widgets::Block;
 
@@ -256,11 +258,11 @@ impl LegendPosition {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Axis {
-    title: Option<String>,
+    title: Option<RLine<'static>>,
     bounds: [f64; 2],
-    labels: Vec<String>,
+    labels: Vec<RLine<'static>>,
     style: Option<Style>,
-    labels_alignment: String,
+    labels_alignment: RAlignment,
 }
 
 impl Axis {
@@ -275,7 +277,7 @@ impl Axis {
         if let Some(ref style) = self.style {
             axis = axis.style(style.inner);
         }
-        axis = axis.labels_alignment(parse_alignment(&self.labels_alignment)?);
+        axis = axis.labels_alignment(self.labels_alignment);
         Ok(axis)
     }
 }
@@ -289,14 +291,14 @@ impl Axis {
             bounds: [0.0, 0.0],
             labels: Vec::new(),
             style: None,
-            labels_alignment: "left".to_string(),
+            labels_alignment: RAlignment::Left,
         }
     }
 
-    pub fn title(&self, title: &str) -> Self {
+    pub fn title(&self, title: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut next = self.clone();
-        next.title = Some(title.to_string());
-        next
+        next.title = Some(line_from_py(title)?);
+        Ok(next)
     }
 
     pub fn bounds(&self, min: f64, max: f64) -> Self {
@@ -305,10 +307,13 @@ impl Axis {
         next
     }
 
-    pub fn labels(&self, labels: Vec<String>) -> Self {
+    pub fn labels(&self, labels: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut next = self.clone();
-        next.labels = labels;
-        next
+        next.labels = labels
+            .try_iter()?
+            .map(|item| line_from_py(&item?))
+            .collect::<PyResult<_>>()?;
+        Ok(next)
     }
 
     pub fn style(&self, style: &Style) -> Self {
@@ -317,10 +322,19 @@ impl Axis {
         next
     }
 
-    pub fn labels_alignment(&self, alignment: &str) -> PyResult<Self> {
-        parse_alignment(alignment)?;
+    pub fn labels_alignment(&self, alignment: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut next = self.clone();
-        next.labels_alignment = normalize(alignment);
+        next.labels_alignment = if let Ok(value) = alignment.extract::<Alignment>() {
+            match value {
+                Alignment::Left => RAlignment::Left,
+                Alignment::Center => RAlignment::Center,
+                Alignment::Right => RAlignment::Right,
+            }
+        } else if let Ok(value) = alignment.extract::<HorizontalAlignment>() {
+            value.to_ratatui()
+        } else {
+            parse_alignment(&alignment.extract::<String>()?)?
+        };
         Ok(next)
     }
 
@@ -332,7 +346,7 @@ impl Axis {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Dataset {
-    name: Option<String>,
+    name: Option<RLine<'static>>,
     data: Vec<(f64, f64)>,
     marker: Marker,
     graph_type: GraphType,
@@ -371,10 +385,10 @@ impl Dataset {
         }
     }
 
-    pub fn name(&self, name: &str) -> Self {
+    pub fn name(&self, name: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut next = self.clone();
-        next.name = Some(name.to_string());
-        next
+        next.name = Some(line_from_py(name)?);
+        Ok(next)
     }
 
     pub fn data(&self, data: Vec<(f64, f64)>) -> Self {

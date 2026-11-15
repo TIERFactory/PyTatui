@@ -14,7 +14,7 @@
 use std::io::{self, Stdout};
 use std::time::Duration;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use crossterm::{
@@ -28,11 +28,15 @@ use crossterm::{
 use ratatui::{
     CompletedFrame as RCompletedFrame, Frame as RFrame, Terminal as RTerminal,
     TerminalOptions as RTerminalOptions, Viewport as RViewport,
-    backend::CrosstermBackend,
-    buffer::Buffer as RBuffer,
-    layout::{Position as RPosition, Rect as RRect},
+    backend::{
+        Backend, ClearType as RClearType, CrosstermBackend, TestBackend as RTestBackend,
+        WindowSize as RWindowSize,
+    },
+    buffer::{Buffer as RBuffer, Cell as RCell},
+    layout::{Position as RPosition, Rect as RRect, Size as RSize},
 };
 
+use crate::backend::{TestBackend, WindowSize};
 use crate::buffer::Buffer;
 use crate::calendar::Monthly;
 use crate::canvas::{Canvas, Map};
@@ -44,6 +48,7 @@ use crate::crossterm::event::{
 use crate::errors::{io_err_to_py, render_err_to_py};
 use crate::layout::{Position, Rect, Size};
 use crate::prompts::{PasswordPrompt, TextPrompt, TextState};
+use crate::text::{Line, Span, Text};
 use crate::widgets::{
     BarChart, Block, Clear, Fill, Gauge, LineGauge, List, ListState, Paragraph, RatatuiLogo,
     RatatuiMascot, Scrollbar, ScrollbarState, Sparkline, Table, TableState, Tabs,
@@ -91,6 +96,7 @@ pub struct PyKeyEvent {
     /// Extra kitty keyboard-protocol state (see the `state` property).
     pub(crate) state: CtKeyEventState,
     raw_code: CtKeyCode,
+    raw_kind: CtKeyEventKind,
     modifiers: KeyModifiers,
 }
 
@@ -148,6 +154,7 @@ impl PyKeyEvent {
             kind: key_kind_str(key.kind),
             state: key.state,
             raw_code: key.code,
+            raw_kind: key.kind,
             modifiers: key.modifiers,
         }
     }
@@ -220,6 +227,16 @@ impl PyKeyEvent {
         PyKeyEventState { inner: self.state }
     }
 
+    /// The event kind as a `KeyEventKind`, alongside the legacy `kind` string.
+    #[getter]
+    pub fn kind_enum(&self) -> PyKeyEventKind {
+        match self.raw_kind {
+            CtKeyEventKind::Press => PyKeyEventKind::Press,
+            CtKeyEventKind::Repeat => PyKeyEventKind::Repeat,
+            CtKeyEventKind::Release => PyKeyEventKind::Release,
+        }
+    }
+
     /// The complete Crossterm key code, including media and modifier keys.
     #[getter]
     pub fn key_code(&self) -> PyKeyCode {
@@ -234,6 +251,20 @@ impl PyKeyEvent {
         PyKeyModifiers {
             inner: self.modifiers,
         }
+    }
+
+    fn __eq__(&self, other: &PyKeyEvent) -> bool {
+        CtKeyEvent::new_with_kind_and_state(
+            self.raw_code,
+            self.modifiers,
+            self.raw_kind,
+            self.state,
+        ) == CtKeyEvent::new_with_kind_and_state(
+            other.raw_code,
+            other.modifiers,
+            other.raw_kind,
+            other.state,
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -410,7 +441,7 @@ impl TerminalOptions {
 
 /// The state of the terminal after the last successful draw.
 ///
-/// Returned by `Terminal.try_draw`; valid until the next draw call.
+/// Returned by `Terminal.draw` and `Terminal.try_draw` as a detached snapshot.
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct CompletedFrame {
@@ -445,7 +476,7 @@ impl CompletedFrame {
         }
     }
 
-    /// The frame count after the draw (frames rendered so far).
+    /// The frame's sequence number (zero for the first frame).
     #[getter]
     pub fn count(&self) -> usize {
         self.count
@@ -502,6 +533,57 @@ pub(crate) fn call_with_frame(callback: &Bound<'_, PyAny>, frame: &mut RFrame<'_
     })
 }
 
+fn replace_buffer(target: &mut RBuffer, replacement: &RBuffer) -> PyResult<()> {
+    if target.area != replacement.area {
+        return Err(PyValueError::new_err(
+            "edited buffer must retain its original area",
+        ));
+    }
+    *target = replacement.clone();
+    Ok(())
+}
+
+fn edit_buffer(
+    target: &mut RBuffer,
+    py: Python<'_>,
+    callback: impl FnOnce(&Py<Buffer>) -> PyResult<()>,
+) -> PyResult<()> {
+    let buffer = Py::new(
+        py,
+        Buffer {
+            inner: target.clone(),
+        },
+    )?;
+    callback(&buffer)?;
+    let updated = buffer.try_borrow(py)?;
+    replace_buffer(target, &updated.inner)
+}
+
+fn custom_render_method<'py>(
+    widget: &Bound<'py, PyAny>,
+    stateful: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    match widget.getattr("render") {
+        Ok(method) => Ok(method),
+        Err(err) if err.is_instance_of::<PyAttributeError>(widget.py()) => {
+            let kind = if stateful {
+                "stateful widget"
+            } else {
+                "widget"
+            };
+            Err(render_err_to_py(format!(
+                "Unknown {kind} type: {}",
+                widget
+                    .get_type()
+                    .qualname()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| "?".to_string())
+            )))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[pymethods]
 impl Frame {
     /// The full terminal area available for this frame.
@@ -526,7 +608,35 @@ impl Frame {
         Ok(self.get()?.count())
     }
 
-    /// Render a widget into the given area.
+    /// Return a detached copy of the current buffer.
+    ///
+    /// Use `set_buffer` to write the copy back, or `edit_buffer` to edit it in
+    /// a callback. The buffer's area cannot be changed.
+    pub fn buffer_mut(&mut self) -> PyResult<Buffer> {
+        Ok(Buffer {
+            inner: self.get()?.buffer_mut().clone(),
+        })
+    }
+
+    /// Replace the current buffer with a copy having the same area.
+    pub fn set_buffer(&mut self, buffer: &Buffer) -> PyResult<()> {
+        replace_buffer(self.get()?.buffer_mut(), &buffer.inner)
+    }
+
+    /// Call `callback(buffer)` on a copy and commit it only on success.
+    ///
+    /// Saved buffer objects stay detached; changing their area is an error.
+    pub fn edit_buffer(&mut self, callback: &Bound<'_, PyAny>) -> PyResult<()> {
+        edit_buffer(self.get()?.buffer_mut(), callback.py(), |buffer| {
+            callback.call1((buffer.clone_ref(callback.py()),))?;
+            Ok(())
+        })
+    }
+
+    /// Render a built-in widget, text value, or Python `render(area, buffer)` widget.
+    ///
+    /// Python widgets receive a detached buffer copy. Their changes are applied
+    /// only if `render` returns normally and preserves the buffer area.
     pub fn render_widget(&mut self, widget: &Bound<'_, PyAny>, area: &Rect) -> PyResult<()> {
         let frame = self.get()?;
         let a = area.inner;
@@ -562,21 +672,42 @@ impl Frame {
             RatatuiLogo
         );
 
-        Err(render_err_to_py(format!(
-            "Unknown widget type: {}",
-            widget
-                .get_type()
-                .qualname()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| "?".to_string())
-        )))
+        if let Ok(text) = widget.extract::<String>() {
+            frame.render_widget(text, a);
+            return Ok(());
+        }
+        if let Ok(span) = widget.extract::<PyRef<'_, Span>>() {
+            frame.render_widget(span.to_ratatui(), a);
+            return Ok(());
+        }
+        if let Ok(line) = widget.extract::<PyRef<'_, Line>>() {
+            frame.render_widget(line.to_ratatui(), a);
+            return Ok(());
+        }
+        if let Ok(text) = widget.extract::<PyRef<'_, Text>>() {
+            frame.render_widget(text.to_ratatui(), a);
+            return Ok(());
+        }
+        // Shadow's wrapper type lives in a private module; infer it from Block.
+        if let Ok(shadow) = widget.extract() {
+            let _ = Block::new().shadow(&shadow);
+            frame.render_widget(&shadow.inner, a);
+            return Ok(());
+        }
+
+        let render = custom_render_method(widget, false)?;
+        edit_buffer(frame.buffer_mut(), widget.py(), |buffer| {
+            render.call1((*area, buffer.clone_ref(widget.py())))?;
+            Ok(())
+        })
     }
 
     /// Render any of the supported stateful widgets with its state object.
     ///
-    /// Supported widget/state pairs mirror the typed helpers: `List` +
-    /// `ListState`, `Table` + `TableState` and `Scrollbar` +
-    /// `ScrollbarState`.
+    /// Built-in pairs are `List`/`ListState`, `Table`/`TableState`, and
+    /// `Scrollbar`/`ScrollbarState`. Python widgets implement
+    /// `render(area, buffer, state)`; their buffer copy is committed only on
+    /// success. Mutations to the Python state object are not rolled back.
     pub fn render_stateful_widget(
         &mut self,
         widget: &Bound<'_, PyAny>,
@@ -610,14 +741,11 @@ impl Frame {
             return Ok(());
         }
 
-        Err(render_err_to_py(format!(
-            "Unknown stateful widget type: {}",
-            widget
-                .get_type()
-                .qualname()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| "?".to_string())
-        )))
+        let render = custom_render_method(widget, true)?;
+        edit_buffer(frame.buffer_mut(), widget.py(), |buffer| {
+            render.call1((*area, buffer.clone_ref(widget.py()), state.clone().unbind()))?;
+            Ok(())
+        })
     }
 
     /// After this frame, show the cursor at `position`.
@@ -699,7 +827,100 @@ impl Frame {
 
 // ─── Terminal ────────────────────────────────────────────────────────────────
 
-type RatTerminal = RTerminal<CrosstermBackend<Stdout>>;
+/// A fallible adapter lets `try_draw` propagate Python exceptions for either
+/// backend; upstream's in-memory backend itself has an `Infallible` error.
+enum DriverBackend {
+    Crossterm(CrosstermBackend<Stdout>),
+    Test(RTestBackend),
+}
+
+macro_rules! backend_call {
+    ($backend:expr, $method:ident $(, $arg:expr)*) => {
+        match $backend {
+            DriverBackend::Crossterm(inner) => inner.$method($($arg),*),
+            DriverBackend::Test(inner) => inner.$method($($arg),*).map_err(|never| match never {}),
+        }
+    };
+}
+
+impl Backend for DriverBackend {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a RCell)>,
+    {
+        match self {
+            Self::Crossterm(inner) => inner.draw(content),
+            Self::Test(inner) => {
+                let cells: Vec<_> = content.collect();
+                if cells
+                    .iter()
+                    .any(|(x, y, _)| !inner.buffer().area.contains(RPosition { x: *x, y: *y }))
+                {
+                    return Err(io::Error::other("draw lies outside the test backend"));
+                }
+                inner
+                    .draw(cells.into_iter())
+                    .map_err(|never| match never {})
+            }
+        }
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        if let Self::Test(inner) = &*self
+            && (inner.buffer().area.width == 0 || inner.buffer().area.height == 0)
+        {
+            return Err(io::Error::other("test backend must have a non-empty size"));
+        }
+        backend_call!(self, append_lines, n)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        backend_call!(self, hide_cursor)
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        backend_call!(self, show_cursor)
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<RPosition> {
+        backend_call!(self, get_cursor_position)
+    }
+
+    fn set_cursor_position<P: Into<RPosition>>(&mut self, position: P) -> io::Result<()> {
+        let position = position.into();
+        backend_call!(self, set_cursor_position, position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        backend_call!(self, clear)
+    }
+
+    fn clear_region(&mut self, clear_type: RClearType) -> io::Result<()> {
+        if let Self::Test(inner) = &*self
+            && clear_type != RClearType::All
+            && !inner.buffer().area.contains(inner.cursor_position())
+        {
+            return Err(io::Error::other("cursor is outside the test backend"));
+        }
+        backend_call!(self, clear_region, clear_type)
+    }
+
+    fn size(&self) -> io::Result<RSize> {
+        backend_call!(self, size)
+    }
+
+    fn window_size(&mut self) -> io::Result<RWindowSize> {
+        backend_call!(self, window_size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        backend_call!(self, flush)
+    }
+}
+
+type RatTerminal = RTerminal<DriverBackend>;
 
 /// The terminal driver.
 ///
@@ -722,6 +943,7 @@ type RatTerminal = RTerminal<CrosstermBackend<Stdout>>;
 pub struct Terminal {
     inner: Option<RatTerminal>,
     entered: bool,
+    headless: bool,
     viewport: RViewport,
     use_alt_screen: bool,
     alt_screen: bool,
@@ -733,6 +955,7 @@ impl Terminal {
         Self {
             inner: None,
             entered: false,
+            headless: false,
             viewport,
             use_alt_screen,
             alt_screen: false,
@@ -742,7 +965,7 @@ impl Terminal {
     /// Enter raw mode, optionally the alternate screen, and create the driver.
     fn start(&mut self) -> PyResult<()> {
         enable_raw_mode().map_err(io_err_to_py)?;
-        let backend = CrosstermBackend::new(io::stdout());
+        let backend = DriverBackend::Crossterm(CrosstermBackend::new(io::stdout()));
         if self.use_alt_screen {
             if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
                 let _ = execute!(io::stdout(), LeaveAlternateScreen);
@@ -806,8 +1029,55 @@ impl Terminal {
         Self::configured(viewport, use_alt_screen)
     }
 
+    /// Create an immediately active terminal owning a copy of a `TestBackend`.
+    ///
+    /// The terminal keeps its buffers and frame count across draws. Use
+    /// `backend()` to inspect a snapshot, and `edit_backend` to mutate it.
+    /// No raw mode, alternate screen, or real terminal is used.
+    #[staticmethod]
+    #[pyo3(signature = (backend, options=None))]
+    pub fn with_backend(
+        backend: &TestBackend,
+        options: Option<&TerminalOptions>,
+    ) -> PyResult<Self> {
+        let area = backend.inner.buffer().area;
+        if area.width == 0 || area.height == 0 {
+            return Err(PyValueError::new_err(
+                "test backend must have a non-empty size",
+            ));
+        }
+        let viewport = options
+            .map(|options| options.inner.viewport.clone())
+            .unwrap_or_default();
+        if let RViewport::Fixed(fixed) = &viewport
+            && (fixed.right() > area.right() || fixed.bottom() > area.bottom())
+        {
+            return Err(PyValueError::new_err(
+                "fixed viewport lies outside the test backend",
+            ));
+        }
+        let inner = RTerminal::with_options(
+            DriverBackend::Test(backend.inner.clone()),
+            RTerminalOptions {
+                viewport: viewport.clone(),
+            },
+        )
+        .map_err(io_err_to_py)?;
+        Ok(Self {
+            inner: Some(inner),
+            entered: true,
+            headless: true,
+            viewport,
+            use_alt_screen: false,
+            alt_screen: false,
+        })
+    }
+
     pub fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
         if !slf.entered {
+            if slf.headless {
+                return Err(PyRuntimeError::new_err("headless Terminal is closed"));
+            }
             slf.start()?;
         }
         Ok(slf)
@@ -825,6 +1095,11 @@ impl Terminal {
 
     /// Restore the terminal (raw mode off, alternate screen left).
     pub fn restore(&mut self) -> PyResult<()> {
+        if self.headless {
+            self.inner = None;
+            self.entered = false;
+            return Ok(());
+        }
         if self.entered {
             let mut first_error = None;
             if let Some(term) = self.inner.as_mut() {
@@ -866,44 +1141,56 @@ impl Terminal {
     /// Render one frame with a callback that may raise.
     ///
     /// The callback receives a `Frame`. Like upstream `Terminal::draw`, the
-    /// render pass is applied when the callback succeeds; if it raises, the
-    /// exception is propagated and ratatui leaves the terminal unchanged.
+    /// render pass is applied when the callback succeeds. On a callback
+    /// exception, its buffer edits are discarded and the exception propagates.
+    /// Autoresizing, if needed, occurs before the callback.
     pub fn try_draw(&mut self, draw_fn: &Bound<'_, PyAny>) -> PyResult<CompletedFrame> {
         let term = self.get()?;
+        term.autoresize().map_err(io_err_to_py)?;
+        let before = term.current_buffer_mut().clone();
         let mut py_err: Option<PyErr> = None;
 
-        let completed = term.try_draw(|frame| -> io::Result<()> {
-            match call_with_frame(draw_fn, frame) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    py_err = Some(err);
-                    Err(io::Error::other("python draw callback raised"))
+        let completed = term
+            .try_draw(|frame| -> io::Result<()> {
+                match call_with_frame(draw_fn, frame) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        py_err = Some(err);
+                        Err(io::Error::other("python draw callback raised"))
+                    }
                 }
-            }
-        });
+            })
+            .map(CompletedFrame::from_ratatui);
 
-        match completed {
-            Ok(frame) => Ok(CompletedFrame::from_ratatui(frame)),
-            Err(err) => Err(py_err.take().unwrap_or_else(|| io_err_to_py(err))),
+        if let Some(err) = py_err {
+            *term.current_buffer_mut() = before;
+            return Err(err);
         }
+        completed.map_err(io_err_to_py)
     }
 
     /// Render one frame with a callback.
     ///
     /// The callback receives a `Frame` and must render the whole UI. Any
     /// exception it raises is propagated after the frame is flushed.
-    pub fn draw(&mut self, draw_fn: &Bound<'_, PyAny>) -> PyResult<()> {
+    pub fn draw(&mut self, draw_fn: &Bound<'_, PyAny>) -> PyResult<CompletedFrame> {
         let term = self.get()?;
         let mut err = None;
 
-        term.draw(|frame| {
-            if let Err(e) = call_with_frame(draw_fn, frame) {
-                err = Some(e);
-            }
-        })
-        .map_err(io_err_to_py)?;
+        let completed = term
+            .draw(|frame| {
+                if let Err(e) = call_with_frame(draw_fn, frame) {
+                    err = Some(e);
+                }
+            })
+            .map(CompletedFrame::from_ratatui)
+            .map_err(io_err_to_py)?;
 
-        if let Some(e) = err { Err(e) } else { Ok(()) }
+        if let Some(e) = err {
+            Err(e)
+        } else {
+            Ok(completed)
+        }
     }
 
     /// Insert `height` lines above an inline viewport.
@@ -912,40 +1199,19 @@ impl Terminal {
     /// in place. For fullscreen and fixed viewports this is a no-op (matching
     /// upstream `Terminal::insert_before`).
     pub fn insert_before(&mut self, height: u16, draw_fn: &Bound<'_, PyAny>) -> PyResult<()> {
-        let term = self.get()?;
-        let mut py_err: Option<PyErr> = None;
-
-        term.insert_before(height, |buffer| {
-            Python::attach(|py| {
-                let py_buffer = match Py::new(
-                    py,
-                    Buffer {
-                        inner: buffer.clone(),
-                    },
-                ) {
-                    Ok(py_buffer) => py_buffer,
-                    Err(err) => {
-                        py_err = Some(err);
-                        return;
-                    }
-                };
-                if let Err(err) = draw_fn.call1((py_buffer.clone_ref(py),)) {
-                    py_err = Some(err);
-                    return;
-                }
-                match py_buffer.try_borrow(py) {
-                    Ok(updated) => *buffer = updated.inner.clone(),
-                    Err(err) => py_err = Some(err.into()),
-                }
-            });
-        })
-        .map_err(io_err_to_py)?;
-
-        if let Some(err) = py_err {
-            Err(err)
-        } else {
-            Ok(())
+        if !matches!(&self.viewport, RViewport::Inline(_)) {
+            self.get()?;
+            return Ok(());
         }
+        let term = self.get()?;
+        let width = term.get_frame().area().width;
+        let mut prepared = RBuffer::empty(RRect::new(0, 0, width, height));
+        edit_buffer(&mut prepared, draw_fn.py(), |buffer| {
+            draw_fn.call1((buffer.clone_ref(draw_fn.py()),))?;
+            Ok(())
+        })?;
+        term.insert_before(height, |buffer| *buffer = prepared)
+            .map_err(io_err_to_py)
     }
 
     /// Poll for a single key-press event.
@@ -955,6 +1221,11 @@ impl Terminal {
     /// and repeat events are skipped, keeping the legacy semantics intact.
     #[pyo3(signature = (timeout_ms=0))]
     pub fn poll_event(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Option<PyKeyEvent>> {
+        if self.headless {
+            return Err(PyRuntimeError::new_err(
+                "headless terminals do not read terminal events",
+            ));
+        }
         let timeout = Duration::from_millis(timeout_ms);
         let next = py
             .detach(|| -> io::Result<Option<Event>> {
@@ -980,6 +1251,11 @@ impl Terminal {
     /// objects (empty when the timeout expires).
     #[pyo3(signature = (timeout_ms=0))]
     pub fn poll_events(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Vec<PyEvent>> {
+        if self.headless {
+            return Err(PyRuntimeError::new_err(
+                "headless terminals do not read terminal events",
+            ));
+        }
         let events = py
             .detach(|| -> io::Result<Vec<Event>> {
                 let mut events = Vec::new();
@@ -997,9 +1273,137 @@ impl Terminal {
 
     /// Block until the next terminal event arrives and return it.
     pub fn read_event(&self, py: Python<'_>) -> PyResult<PyEvent> {
+        if self.headless {
+            return Err(PyRuntimeError::new_err(
+                "headless terminals do not read terminal events",
+            ));
+        }
         Ok(PyEvent::from_crossterm(
             py.detach(event::read).map_err(io_err_to_py)?,
         ))
+    }
+
+    /// Return a detached snapshot of this terminal's `TestBackend`.
+    ///
+    /// Only terminals created with `with_backend` have a test backend.
+    pub fn backend(&mut self) -> PyResult<TestBackend> {
+        match self.get()?.backend() {
+            DriverBackend::Test(inner) => Ok(TestBackend {
+                inner: inner.clone(),
+            }),
+            DriverBackend::Crossterm(_) => Err(PyRuntimeError::new_err(
+                "backend snapshots are only available for a test backend",
+            )),
+        }
+    }
+
+    /// Call `callback(backend)` on a test-backend copy, committing on success.
+    ///
+    /// This permits, for example, resizing the backend before `autoresize`.
+    /// Direct screen changes can desynchronize ratatui; call `clear` when
+    /// appropriate. A saved callback argument remains detached.
+    pub fn edit_backend(&mut self, callback: &Bound<'_, PyAny>) -> PyResult<()> {
+        let term = self.get()?;
+        let inner = match term.backend_mut() {
+            DriverBackend::Test(inner) => inner,
+            DriverBackend::Crossterm(_) => {
+                return Err(PyRuntimeError::new_err(
+                    "backend editing is only available for a test backend",
+                ));
+            }
+        };
+        let py = callback.py();
+        let copy = Py::new(
+            py,
+            TestBackend {
+                inner: inner.clone(),
+            },
+        )?;
+        callback.call1((copy.clone_ref(py),))?;
+        let updated = copy.try_borrow(py)?;
+        let area = updated.inner.buffer().area;
+        if area.width == 0 || area.height == 0 {
+            return Err(PyValueError::new_err(
+                "test backend must have a non-empty size",
+            ));
+        }
+        *inner = updated.inner.clone();
+        Ok(())
+    }
+
+    /// Render into a short-lived manual frame without presenting it.
+    ///
+    /// The callback's changes are discarded on error. Cursor requests on this
+    /// frame are not applied; use `apply_buffer_with_cursor` when presenting.
+    pub fn get_frame(&mut self, callback: &Bound<'_, PyAny>) -> PyResult<()> {
+        let term = self.get()?;
+        let before = term.current_buffer_mut().clone();
+        let result = call_with_frame(callback, &mut term.get_frame());
+        if result.is_err() {
+            *term.current_buffer_mut() = before;
+        }
+        result
+    }
+
+    /// Return a detached copy of the buffer used for the next render pass.
+    pub fn current_buffer_mut(&mut self) -> PyResult<Buffer> {
+        Ok(Buffer {
+            inner: self.get()?.current_buffer_mut().clone(),
+        })
+    }
+
+    /// Replace the current buffer with a copy of the same area.
+    pub fn set_current_buffer(&mut self, buffer: &Buffer) -> PyResult<()> {
+        replace_buffer(self.get()?.current_buffer_mut(), &buffer.inner)
+    }
+
+    /// Edit a detached current-buffer copy, committing only on success.
+    pub fn edit_current_buffer(&mut self, callback: &Bound<'_, PyAny>) -> PyResult<()> {
+        edit_buffer(self.get()?.current_buffer_mut(), callback.py(), |buffer| {
+            callback.call1((buffer.clone_ref(callback.py()),))?;
+            Ok(())
+        })
+    }
+
+    /// Send the current buffer diff to the backend without swapping buffers.
+    pub fn flush(&mut self) -> PyResult<()> {
+        self.get()?.flush().map_err(io_err_to_py)
+    }
+
+    /// Clear the inactive buffer and make it the next current buffer.
+    pub fn swap_buffers(&mut self) -> PyResult<()> {
+        self.get()?.swap_buffers();
+        Ok(())
+    }
+
+    /// Flush the backend's buffered output (distinct from `Terminal.flush`).
+    pub fn flush_backend(&mut self) -> PyResult<()> {
+        self.get()?.backend_mut().flush().map_err(io_err_to_py)
+    }
+
+    /// Present the current buffer, hiding the cursor and returning a snapshot.
+    pub fn apply_buffer(&mut self) -> PyResult<CompletedFrame> {
+        self.get()?
+            .apply_buffer()
+            .map(CompletedFrame::from_ratatui)
+            .map_err(io_err_to_py)
+    }
+
+    /// Present the current buffer, optionally showing the cursor at `position`.
+    #[pyo3(signature = (position=None))]
+    pub fn apply_buffer_with_cursor(
+        &mut self,
+        position: Option<&Position>,
+    ) -> PyResult<CompletedFrame> {
+        self.get()?
+            .apply_buffer_with_cursor(position.map(|position| position.inner))
+            .map(CompletedFrame::from_ratatui)
+            .map_err(io_err_to_py)
+    }
+
+    /// Recompute fullscreen or inline viewport dimensions if the backend changed.
+    pub fn autoresize(&mut self) -> PyResult<()> {
+        self.get()?.autoresize().map_err(io_err_to_py)
     }
 
     /// The current terminal area.
@@ -1015,6 +1419,16 @@ impl Terminal {
         Ok(Size { inner: size })
     }
 
+    /// The backend window size in cells and pixels.
+    pub fn window_size(&mut self) -> PyResult<WindowSize> {
+        Ok(WindowSize::from_inner(
+            self.get()?
+                .backend_mut()
+                .window_size()
+                .map_err(io_err_to_py)?,
+        ))
+    }
+
     /// Resize ratatui's viewport to `area`.
     ///
     /// Mainly useful for fixed viewports, which are not resized automatically.
@@ -1022,10 +1436,30 @@ impl Terminal {
         self.get()?.resize(area.inner).map_err(io_err_to_py)
     }
 
-    /// Move the cursor to `position` and show it.
+    /// Query the current cursor position from the backend.
+    pub fn get_cursor_position(&mut self) -> PyResult<Position> {
+        Ok(Position {
+            inner: self.get()?.get_cursor_position().map_err(io_err_to_py)?,
+        })
+    }
+
+    /// Deprecated tuple-returning alias of `get_cursor_position`.
+    pub fn get_cursor(&mut self) -> PyResult<(u16, u16)> {
+        let position = self.get()?.get_cursor_position().map_err(io_err_to_py)?;
+        Ok((position.x, position.y))
+    }
+
+    /// Move the cursor to `position` without changing its visibility.
     pub fn set_cursor_position(&mut self, position: &Position) -> PyResult<()> {
         self.get()?
             .set_cursor_position(position.inner)
+            .map_err(io_err_to_py)
+    }
+
+    /// Deprecated `(x, y)` alias of `set_cursor_position`.
+    pub fn set_cursor(&mut self, x: u16, y: u16) -> PyResult<()> {
+        self.get()?
+            .set_cursor_position(RPosition { x, y })
             .map_err(io_err_to_py)
     }
 

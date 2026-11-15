@@ -508,6 +508,50 @@ impl Color {
         parse_color_checked(text)
     }
 
+    /// Variant name: a named colour, `"indexed"`, or `"rgb"`.
+    #[getter]
+    pub fn variant(&self) -> &'static str {
+        match self.inner {
+            RColor::Reset => "reset",
+            RColor::Black => "black",
+            RColor::Red => "red",
+            RColor::Green => "green",
+            RColor::Yellow => "yellow",
+            RColor::Blue => "blue",
+            RColor::Magenta => "magenta",
+            RColor::Cyan => "cyan",
+            RColor::Gray => "gray",
+            RColor::DarkGray => "dark_gray",
+            RColor::LightRed => "light_red",
+            RColor::LightGreen => "light_green",
+            RColor::LightYellow => "light_yellow",
+            RColor::LightBlue => "light_blue",
+            RColor::LightMagenta => "light_magenta",
+            RColor::LightCyan => "light_cyan",
+            RColor::White => "white",
+            RColor::Rgb(_, _, _) => "rgb",
+            RColor::Indexed(_) => "indexed",
+        }
+    }
+
+    /// RGB components, or `None` for other variants.
+    #[getter]
+    pub fn rgb_components(&self) -> Option<(u8, u8, u8)> {
+        match self.inner {
+            RColor::Rgb(r, g, b) => Some((r, g, b)),
+            _ => None,
+        }
+    }
+
+    /// Palette index, or `None` for other variants.
+    #[getter]
+    pub fn index(&self) -> Option<u8> {
+        match self.inner {
+            RColor::Indexed(index) => Some(index),
+            _ => None,
+        }
+    }
+
     fn __repr__(&self) -> String {
         format!("Color({:?})", self.inner)
     }
@@ -537,6 +581,26 @@ impl Modifier {
     pub fn new() -> Self {
         Self {
             inner: RModifier::empty(),
+        }
+    }
+
+    /// Build a modifier set from known bits, or return `None` for unknown bits.
+    #[staticmethod]
+    pub fn from_bits(bits: u16) -> Option<Self> {
+        RModifier::from_bits(bits).map(|inner| Self { inner })
+    }
+
+    /// An empty modifier set.
+    #[staticmethod]
+    pub fn empty() -> Self {
+        Self::new()
+    }
+
+    /// All known modifier flags.
+    #[staticmethod]
+    pub fn all() -> Self {
+        Self {
+            inner: RModifier::all(),
         }
     }
 
@@ -595,6 +659,29 @@ impl Modifier {
         }
     }
 
+    /// `True` when all flags in `other` are present.
+    pub fn contains(&self, other: &Modifier) -> bool {
+        self.inner.contains(other.inner)
+    }
+
+    /// `True` when at least one flag in `other` is present.
+    pub fn intersects(&self, other: &Modifier) -> bool {
+        self.inner.intersects(other.inner)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn is_all(&self) -> bool {
+        self.inner.is_all()
+    }
+
+    /// Raw bit representation.
+    pub fn bits(&self) -> u16 {
+        self.inner.bits()
+    }
+
     /// Bitwise OR — combine modifiers.
     pub fn __or__(&self, other: &Modifier) -> Modifier {
         Modifier {
@@ -609,6 +696,33 @@ impl Modifier {
         }
     }
 
+    /// Symmetric difference of modifier sets.
+    pub fn __xor__(&self, other: &Modifier) -> Modifier {
+        Modifier {
+            inner: self.inner ^ other.inner,
+        }
+    }
+
+    /// Remove flags present in the other set.
+    pub fn __sub__(&self, other: &Modifier) -> Modifier {
+        Modifier {
+            inner: self.inner.difference(other.inner),
+        }
+    }
+
+    /// Complement within the known flags.
+    pub fn __invert__(&self) -> Modifier {
+        Modifier { inner: !self.inner }
+    }
+
+    fn __eq__(&self, other: &Modifier) -> bool {
+        self.inner == other.inner
+    }
+
+    fn __hash__(&self) -> u64 {
+        u64::from(self.inner.bits())
+    }
+
     fn __repr__(&self) -> String {
         format!("Modifier({:?})", self.inner)
     }
@@ -618,7 +732,7 @@ impl Modifier {
 
 /// A complete style descriptor: foreground colour, background colour, modifiers.
 ///
-/// All builder methods return `self` for fluent chaining:
+/// Builder methods return new styles for fluent chaining:
 ///
 /// ```python
 /// from pytatui import Style, Color, Modifier
@@ -769,6 +883,132 @@ impl Style {
         self.add_modifier(&Modifier::rapid_blink())
     }
 
+    pub fn not_bold(&self) -> Style {
+        self.remove_modifier(&Modifier::bold())
+    }
+    pub fn not_dim(&self) -> Style {
+        self.remove_modifier(&Modifier::dim())
+    }
+    pub fn not_italic(&self) -> Style {
+        self.remove_modifier(&Modifier::italic())
+    }
+    pub fn not_underlined(&self) -> Style {
+        self.remove_modifier(&Modifier::underlined())
+    }
+    pub fn not_slow_blink(&self) -> Style {
+        self.remove_modifier(&Modifier::slow_blink())
+    }
+    pub fn not_rapid_blink(&self) -> Style {
+        self.remove_modifier(&Modifier::rapid_blink())
+    }
+    pub fn not_reversed(&self) -> Style {
+        self.remove_modifier(&Modifier::reversed())
+    }
+    pub fn not_hidden(&self) -> Style {
+        self.remove_modifier(&Modifier::hidden())
+    }
+    pub fn not_crossed_out(&self) -> Style {
+        self.remove_modifier(&Modifier::crossed_out())
+    }
+
+    pub fn black(&self) -> Style {
+        self.fg(&Color::black())
+    }
+    pub fn red(&self) -> Style {
+        self.fg(&Color::red())
+    }
+    pub fn green(&self) -> Style {
+        self.fg(&Color::green())
+    }
+    pub fn yellow(&self) -> Style {
+        self.fg(&Color::yellow())
+    }
+    pub fn blue(&self) -> Style {
+        self.fg(&Color::blue())
+    }
+    pub fn magenta(&self) -> Style {
+        self.fg(&Color::magenta())
+    }
+    pub fn cyan(&self) -> Style {
+        self.fg(&Color::cyan())
+    }
+    pub fn gray(&self) -> Style {
+        self.fg(&Color::gray())
+    }
+    pub fn dark_gray(&self) -> Style {
+        self.fg(&Color::dark_gray())
+    }
+    pub fn light_red(&self) -> Style {
+        self.fg(&Color::light_red())
+    }
+    pub fn light_green(&self) -> Style {
+        self.fg(&Color::light_green())
+    }
+    pub fn light_yellow(&self) -> Style {
+        self.fg(&Color::light_yellow())
+    }
+    pub fn light_blue(&self) -> Style {
+        self.fg(&Color::light_blue())
+    }
+    pub fn light_magenta(&self) -> Style {
+        self.fg(&Color::light_magenta())
+    }
+    pub fn light_cyan(&self) -> Style {
+        self.fg(&Color::light_cyan())
+    }
+    pub fn white(&self) -> Style {
+        self.fg(&Color::white())
+    }
+
+    pub fn on_black(&self) -> Style {
+        self.bg(&Color::black())
+    }
+    pub fn on_red(&self) -> Style {
+        self.bg(&Color::red())
+    }
+    pub fn on_green(&self) -> Style {
+        self.bg(&Color::green())
+    }
+    pub fn on_yellow(&self) -> Style {
+        self.bg(&Color::yellow())
+    }
+    pub fn on_blue(&self) -> Style {
+        self.bg(&Color::blue())
+    }
+    pub fn on_magenta(&self) -> Style {
+        self.bg(&Color::magenta())
+    }
+    pub fn on_cyan(&self) -> Style {
+        self.bg(&Color::cyan())
+    }
+    pub fn on_gray(&self) -> Style {
+        self.bg(&Color::gray())
+    }
+    pub fn on_dark_gray(&self) -> Style {
+        self.bg(&Color::dark_gray())
+    }
+    pub fn on_light_red(&self) -> Style {
+        self.bg(&Color::light_red())
+    }
+    pub fn on_light_green(&self) -> Style {
+        self.bg(&Color::light_green())
+    }
+    pub fn on_light_yellow(&self) -> Style {
+        self.bg(&Color::light_yellow())
+    }
+    pub fn on_light_blue(&self) -> Style {
+        self.bg(&Color::light_blue())
+    }
+    pub fn on_light_magenta(&self) -> Style {
+        self.bg(&Color::light_magenta())
+    }
+    pub fn on_light_cyan(&self) -> Style {
+        self.bg(&Color::light_cyan())
+    }
+    pub fn on_white(&self) -> Style {
+        self.bg(&Color::white())
+    }
+
     /// Return the foreground colour, or `None` if unset.
     #[getter]
     pub fn foreground(&self) -> Option<Color> {
@@ -779,6 +1019,22 @@ impl Style {
     #[getter]
     pub fn background(&self) -> Option<Color> {
         self.inner.bg.map(|c| Color { inner: c })
+    }
+
+    /// Modifier flags this style adds.
+    #[getter]
+    pub fn added_modifiers(&self) -> Modifier {
+        Modifier {
+            inner: self.inner.add_modifier,
+        }
+    }
+
+    /// Modifier flags this style removes.
+    #[getter]
+    pub fn removed_modifiers(&self) -> Modifier {
+        Modifier {
+            inner: self.inner.sub_modifier,
+        }
     }
 
     fn __repr__(&self) -> String {

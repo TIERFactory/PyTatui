@@ -37,7 +37,30 @@ use ratatui::{
 
 use crate::chart::Marker;
 use crate::style::{Color, Style};
+use crate::text::{Line, Span};
 use crate::widgets::Block;
+
+/// Convert Python text to an owned ratatui line without discarding styling.
+pub(crate) fn line_from_py(value: &Bound<'_, PyAny>) -> PyResult<RTextLine<'static>> {
+    if let Ok(text) = value.extract::<String>() {
+        return Ok(RTextLine::raw(text));
+    }
+    if let Ok(line) = value.extract::<Line>() {
+        return Ok(line.to_ratatui());
+    }
+    if let Ok(span) = value.extract::<Span>() {
+        return Ok(RTextLine::from(span.to_ratatui()));
+    }
+    Err(PyTypeError::new_err("expected a str, Line, or Span"))
+}
+
+fn styled_line(value: &Bound<'_, PyAny>, style: Option<&Style>) -> PyResult<RTextLine<'static>> {
+    let line = line_from_py(value)?;
+    Ok(match style {
+        Some(style) => line.patch_style(style.inner),
+        None => line,
+    })
+}
 
 // ─── internal shape representation ───────────────────────────────────────────
 
@@ -81,12 +104,22 @@ enum Shape {
         fill_to_y: f64,
         color: RColor,
     },
+    Map {
+        resolution: RMapResolution,
+        color: RColor,
+    },
     Label {
         x: f64,
         y: f64,
         text: String,
         style: Option<Style>,
     },
+    RichLabel {
+        x: f64,
+        y: f64,
+        line: RTextLine<'static>,
+    },
+    Custom(Arc<Py<PyAny>>),
 }
 
 /// Draw (or print) one shape onto the upstream canvas context.
@@ -152,6 +185,10 @@ fn draw_shape(ctx: &mut RContext<'_>, shape: &Shape) {
             fill_to_y: *fill_to_y,
             color: *color,
         }),
+        Shape::Map { resolution, color } => ctx.draw(&RMap {
+            resolution: *resolution,
+            color: *color,
+        }),
         Shape::Label { x, y, text, style } => {
             let line = match style {
                 Some(style) => RTextLine::styled(text.clone(), style.inner),
@@ -159,6 +196,8 @@ fn draw_shape(ctx: &mut RContext<'_>, shape: &Shape) {
             };
             ctx.print(*x, *y, line);
         }
+        Shape::RichLabel { x, y, line } => ctx.print(*x, *y, line.clone()),
+        Shape::Custom(_) => unreachable!("custom shapes are expanded before replay"),
     }
 }
 
@@ -178,8 +217,7 @@ enum Op {
     Print {
         x: f64,
         y: f64,
-        text: String,
-        style: Option<Style>,
+        line: RTextLine<'static>,
     },
 }
 
@@ -203,13 +241,7 @@ fn replay_ops(ctx: &mut RContext<'_>, ops: Vec<Op>) {
             Op::Paint { x, y, color } => ctx.draw(&PaintPoint { x, y, color }),
             Op::Layer => ctx.layer(),
             Op::Marker(marker) => ctx.marker(marker),
-            Op::Print { x, y, text, style } => {
-                let line = match style {
-                    Some(style) => RTextLine::styled(text, style.inner),
-                    None => RTextLine::raw(text),
-                };
-                ctx.print(x, y, line);
-            }
+            Op::Print { x, y, line } => ctx.print(x, y, line),
         }
     }
 }
@@ -317,6 +349,16 @@ impl Recorder {
         let mut state = self.lock_state();
         state.marker = marker;
         state.ops.push(Op::Marker(marker));
+    }
+
+    fn draw(&self, shape: Shape) -> PyResult<()> {
+        match shape {
+            Shape::Custom(callback) => run_paint_callback(&callback, self),
+            shape => {
+                self.push(Op::Draw(shape));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -702,27 +744,43 @@ pub struct Label {
     pub(crate) x: f64,
     pub(crate) y: f64,
     pub(crate) text: String,
+    line: Option<RTextLine<'static>>,
     pub(crate) style: Option<Style>,
 }
 
 impl Label {
     fn to_shape(&self) -> Shape {
-        Shape::Label {
-            x: self.x,
-            y: self.y,
-            text: self.text.clone(),
-            style: self.style.clone(),
+        match &self.line {
+            Some(line) => Shape::RichLabel {
+                x: self.x,
+                y: self.y,
+                line: line.clone(),
+            },
+            None => Shape::Label {
+                x: self.x,
+                y: self.y,
+                text: self.text.clone(),
+                style: self.style.clone(),
+            },
         }
     }
 }
 
 #[pymethods]
 impl Label {
-    /// Create a label at `(x, y)` in canvas coordinates.
+    /// Create a label at `(x, y)` from a string, `Line`, or `Span`.
     #[new]
     #[pyo3(signature = (x, y, text, style=None))]
-    pub fn new(x: f64, y: f64, text: String, style: Option<Style>) -> Self {
-        Self { x, y, text, style }
+    pub fn new(x: f64, y: f64, text: &Bound<'_, PyAny>, style: Option<Style>) -> PyResult<Self> {
+        let line = styled_line(text, style.as_ref())?;
+        let plain_text = text.extract::<String>().ok();
+        Ok(Self {
+            x,
+            y,
+            text: plain_text.clone().unwrap_or_else(|| line.to_string()),
+            line: plain_text.is_none().then_some(line),
+            style,
+        })
     }
 
     /// The `x` coordinate of the label.
@@ -737,7 +795,7 @@ impl Label {
         self.y
     }
 
-    /// The text of the label.
+    /// The label text as a string, without styling.
     #[getter]
     pub fn text(&self) -> String {
         self.text.clone()
@@ -774,13 +832,28 @@ fn parse_shape(shape: &Bound<'_, PyAny>) -> PyResult<Shape> {
     if let Ok(label) = shape.extract::<PyRef<'_, Label>>() {
         return Ok(label.to_shape());
     }
+    if let Ok(map) = shape.extract::<PyRef<'_, Map>>() {
+        return Ok(Shape::Map {
+            resolution: map.resolution.to_ratatui(),
+            color: map.color,
+        });
+    }
+    if shape.is_callable() {
+        return Ok(Shape::Custom(Arc::new(shape.clone().unbind())));
+    }
+    if shape.hasattr("draw")? {
+        let draw = shape.getattr("draw")?;
+        if draw.is_callable() {
+            return Ok(Shape::Custom(Arc::new(draw.unbind())));
+        }
+    }
     let name = shape
         .get_type()
         .qualname()
         .map(|name| name.to_string())
         .unwrap_or_else(|_| "object".to_string());
     Err(PyTypeError::new_err(format!(
-        "expected a canvas shape (Circle, Rectangle, CanvasLine, FilledLine, Points or Label), got {name}"
+        "expected a canvas shape or a callable taking a Painter, got {name}"
     )))
 }
 
@@ -852,10 +925,9 @@ impl Painter {
         self.recorder.height
     }
 
-    /// Draw a shape on the canvas.
+    /// Draw a built-in shape, callable, or object with `draw(painter)`.
     pub fn draw(&self, shape: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.recorder.push(Op::Draw(parse_shape(shape)?));
-        Ok(())
+        self.recorder.draw(parse_shape(shape)?)
     }
 
     /// Save the current grid as a layer and start a new one.
@@ -870,8 +942,19 @@ impl Painter {
 
     /// Print text on the canvas at `(x, y)` in canvas coordinates.
     #[pyo3(signature = (x, y, text, style=None))]
-    pub fn print(&self, x: f64, y: f64, text: String, style: Option<Style>) {
-        self.recorder.push(Op::Print { x, y, text, style });
+    pub fn print(
+        &self,
+        x: f64,
+        y: f64,
+        text: &Bound<'_, PyAny>,
+        style: Option<Style>,
+    ) -> PyResult<()> {
+        self.recorder.push(Op::Print {
+            x,
+            y,
+            line: styled_line(text, style.as_ref())?,
+        });
+        Ok(())
     }
 
     /// A [`Context`] view sharing this painter's operations.
@@ -947,10 +1030,9 @@ impl Context {
         self.recorder.set_marker(marker.to_ratatui());
     }
 
-    /// Draw a shape on the canvas.
+    /// Draw a built-in shape, callable, or object with `draw(painter)`.
     pub fn draw(&self, shape: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.recorder.push(Op::Draw(parse_shape(shape)?));
-        Ok(())
+        self.recorder.draw(parse_shape(shape)?)
     }
 
     /// Save the current grid as a layer and start a new one.
@@ -960,8 +1042,19 @@ impl Context {
 
     /// Print text on the canvas at `(x, y)` in canvas coordinates.
     #[pyo3(signature = (x, y, text, style=None))]
-    pub fn print(&self, x: f64, y: f64, text: String, style: Option<Style>) {
-        self.recorder.push(Op::Print { x, y, text, style });
+    pub fn print(
+        &self,
+        x: f64,
+        y: f64,
+        text: &Bound<'_, PyAny>,
+        style: Option<Style>,
+    ) -> PyResult<()> {
+        self.recorder.push(Op::Print {
+            x,
+            y,
+            line: styled_line(text, style.as_ref())?,
+        });
+        Ok(())
     }
 
     /// A [`Painter`] view sharing this context's operations.
@@ -1079,22 +1172,31 @@ fn render_canvas(canvas: &Canvas, area: Rect, buf: &mut Buffer) -> PyResult<()> 
         .background_color(canvas.background_color)
         .marker(canvas.marker)
         .paint(|ctx| {
+            let recorder = Recorder::new(
+                canvas_area.width,
+                canvas_area.height,
+                canvas.effective_x_bounds(),
+                canvas.effective_y_bounds(),
+                canvas.marker,
+            );
             for shape in &canvas.shapes {
-                draw_shape(ctx, shape);
-            }
-            if let Some(callable) = &canvas.paint_func {
-                let result = run_paint_callback(
-                    callable,
-                    ctx,
-                    canvas_area,
-                    canvas.effective_x_bounds(),
-                    canvas.effective_y_bounds(),
-                    canvas.marker,
-                );
-                if let Err(callback_error) = result {
-                    *error.borrow_mut() = Some(callback_error);
+                if let Shape::Custom(callback) = shape {
+                    if let Err(callback_error) = run_paint_callback(callback, &recorder) {
+                        *error.borrow_mut() = Some(callback_error);
+                        return;
+                    }
+                    replay_ops(ctx, recorder.take());
+                } else {
+                    draw_shape(ctx, shape);
                 }
             }
+            if let Some(callable) = &canvas.paint_func
+                && let Err(callback_error) = run_paint_callback(callable, &recorder)
+            {
+                *error.borrow_mut() = Some(callback_error);
+                return;
+            }
+            replay_ops(ctx, recorder.take());
         })
         .render(canvas_area, buf);
 
@@ -1104,18 +1206,9 @@ fn render_canvas(canvas: &Canvas, area: Rect, buf: &mut Buffer) -> PyResult<()> 
     }
 }
 
-/// Invoke the Python `paint` callback with a configured [`Painter`], then
-/// replay everything the callback recorded onto the live canvas context.
-fn run_paint_callback(
-    callable: &Py<PyAny>,
-    ctx: &mut RContext<'_>,
-    area: Rect,
-    x_bounds: [f64; 2],
-    y_bounds: [f64; 2],
-    marker: RMarker,
-) -> PyResult<()> {
+/// Invoke a Python callback with a painter sharing the current recording.
+fn run_paint_callback(callable: &Py<PyAny>, recorder: &Recorder) -> PyResult<()> {
     Python::attach(|py| {
-        let recorder = Recorder::new(area.width, area.height, x_bounds, y_bounds, marker);
         let painter = Py::new(
             py,
             Painter {
@@ -1123,8 +1216,6 @@ fn run_paint_callback(
             },
         )?;
         callable.bind(py).call1((painter,))?;
-        let ops = recorder.take();
-        replay_ops(ctx, ops);
         Ok(())
     })
 }
@@ -1195,10 +1286,27 @@ impl Canvas {
         Ok(next)
     }
 
-    /// Draw a shape object (`Circle`, `Rectangle`, `CanvasLine`, `FilledLine`,
-    /// `Points` or `Label`).
+    /// Draw a built-in shape or a Python callable / object with `draw(painter)`.
+    /// Custom shapes are called on every render.
     pub fn draw(&mut self, shape: &Bound<'_, PyAny>) -> PyResult<()> {
         self.shapes.push(parse_shape(shape)?);
+        Ok(())
+    }
+
+    /// Print a string, `Line`, or `Span` at `(x, y)`.
+    #[pyo3(signature = (x, y, text, style=None))]
+    pub fn print(
+        &mut self,
+        x: f64,
+        y: f64,
+        text: &Bound<'_, PyAny>,
+        style: Option<Style>,
+    ) -> PyResult<()> {
+        self.shapes.push(Shape::RichLabel {
+            x,
+            y,
+            line: styled_line(text, style.as_ref())?,
+        });
         Ok(())
     }
 
@@ -1269,11 +1377,12 @@ impl MapResolution {
     }
 }
 
-/// A world map rendered onto a canvas.
+/// A world map usable as a standalone widget or as a canvas shape.
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Map {
     resolution: MapResolution,
+    color: RColor,
 }
 
 impl Map {
@@ -1286,19 +1395,33 @@ impl Map {
 #[pymethods]
 impl Map {
     #[new]
-    #[pyo3(signature = (resolution=None))]
-    pub fn new(resolution: Option<MapResolution>) -> Self {
+    #[pyo3(signature = (resolution=None, color=None))]
+    pub fn new(resolution: Option<MapResolution>, color: Option<Color>) -> Self {
         Self {
             resolution: resolution.unwrap_or(MapResolution::Low),
+            color: color.map_or(RColor::White, |color| color.inner),
         }
     }
 
     pub fn resolution(&self, resolution: MapResolution) -> Self {
-        Self { resolution }
+        Self {
+            resolution,
+            ..self.clone()
+        }
+    }
+
+    pub fn color(&self, color: &Color) -> Self {
+        Self {
+            color: color.inner,
+            ..self.clone()
+        }
     }
 
     fn __repr__(&self) -> String {
-        format!("Map(resolution={:?})", self.resolution)
+        format!(
+            "Map(resolution={:?}, color={:?})",
+            self.resolution, self.color
+        )
     }
 }
 
@@ -1316,7 +1439,7 @@ impl Widget for &Map {
             .paint(|ctx| {
                 ctx.draw(&RMap {
                     resolution,
-                    color: RColor::White,
+                    color: self.color,
                 });
             })
             .render(area, buf);

@@ -116,7 +116,7 @@ impl BorderType {
 #[derive(Clone, Debug)]
 pub struct Block {
     /// Titles in insertion order; `None` means "use the default position".
-    titles: Vec<(Option<TitlePosition>, String)>,
+    titles: Vec<(Option<TitlePosition>, RLine<'static>)>,
     borders: u8, // bit flags: 1=top, 2=right, 4=bottom, 8=left
     border_type: BorderType,
     border_set: Option<BorderSet>,
@@ -190,7 +190,7 @@ impl Block {
         // title_bottom with one Line per title; alignment defaults are applied
         // through `title_alignment`.
         for (position, title) in &self.titles {
-            let line: RLine<'static> = RLine::from(title.clone());
+            let line = title.clone();
             block = match position {
                 None => block.title(line),
                 Some(TitlePosition::Top) => block.title_top(line),
@@ -243,10 +243,10 @@ impl Block {
     }
 
     /// Set the top title.  Returns `self` for chaining.
-    pub fn title(&self, title: &str) -> Block {
+    pub fn title(&self, title: &Bound<'_, PyAny>) -> PyResult<Block> {
         let mut b = self.clone();
-        b.titles.push((None, title.to_string()));
-        b
+        b.titles.push((None, super::line_from_py(title)?));
+        Ok(b)
     }
 
     /// Add a title explicitly rendered on the top border.
@@ -260,18 +260,19 @@ impl Block {
     ///
     /// Block().bordered().title_top("left").title_top("right")
     /// ```
-    pub fn title_top(&self, title: &str) -> Block {
+    pub fn title_top(&self, title: &Bound<'_, PyAny>) -> PyResult<Block> {
         let mut b = self.clone();
-        b.titles.push((Some(TitlePosition::Top), title.to_string()));
-        b
+        b.titles
+            .push((Some(TitlePosition::Top), super::line_from_py(title)?));
+        Ok(b)
     }
 
     /// Set a title at the bottom of the block.
-    pub fn title_bottom(&self, title: &str) -> Block {
+    pub fn title_bottom(&self, title: &Bound<'_, PyAny>) -> PyResult<Block> {
         let mut b = self.clone();
         b.titles
-            .push((Some(TitlePosition::Bottom), title.to_string()));
-        b
+            .push((Some(TitlePosition::Bottom), super::line_from_py(title)?));
+        Ok(b)
     }
 
     /// Set the default position for titles added with [`title`](Block.title):
@@ -325,6 +326,7 @@ impl Block {
     pub fn border_type(&self, bt: &BorderType) -> Block {
         let mut b = self.clone();
         b.border_type = bt.clone();
+        b.border_set = None;
         b
     }
 
@@ -474,7 +476,7 @@ impl Block {
     }
 
     fn __repr__(&self) -> String {
-        let title = self.titles.first().map(|(_, text)| text.as_str());
+        let title = self.titles.first().map(|(_, line)| line.to_string());
         format!("Block(title={title:?}, borders=0b{:04b})", self.borders)
     }
 }

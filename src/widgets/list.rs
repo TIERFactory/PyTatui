@@ -233,7 +233,7 @@ pub struct List {
     block: Option<Block>,
     style: Option<Style>,
     highlight_style: Option<Style>,
-    highlight_symbol: Option<String>,
+    highlight_symbol: Option<RLine<'static>>,
     direction: ListDirection,
     repeat_highlight_symbol: bool,
     highlight_spacing: Option<HighlightSpacing>,
@@ -255,9 +255,7 @@ impl List {
             lst = lst.highlight_style(s.inner);
         }
         if let Some(ref sym) = self.highlight_symbol {
-            // ratatui 0.30: highlight_symbol() now takes Into<Line>.
-            // RLine::from(&str) implements Into<Line>, and String → &str is cheap.
-            lst = lst.highlight_symbol(RLine::from(sym.clone()));
+            lst = lst.highlight_symbol(sym.clone());
         }
         lst = lst.direction(self.direction.to_ratatui());
         if self.repeat_highlight_symbol {
@@ -311,10 +309,10 @@ impl List {
         l.highlight_style = Some(style.clone());
         l
     }
-    pub fn highlight_symbol(&self, sym: &str) -> List {
+    pub fn highlight_symbol(&self, sym: &Bound<'_, PyAny>) -> PyResult<List> {
         let mut l = self.clone();
-        l.highlight_symbol = Some(sym.to_string());
-        l
+        l.highlight_symbol = Some(super::line_from_py(sym)?);
+        Ok(l)
     }
     pub fn direction(&self, dir: &ListDirection) -> List {
         let mut l = self.clone();

@@ -75,11 +75,6 @@ pub fn io_err_to_py(e: std::io::Error) -> PyErr {
     BackendError::new_err(e.to_string())
 }
 
-/// Convert a ratatui layout error string to LayoutError.
-pub fn layout_err_to_py(msg: impl Into<String>) -> PyErr {
-    LayoutError::new_err(msg.into())
-}
-
 /// Convert a render failure to RenderError.
 pub fn render_err_to_py(msg: impl Into<String>) -> PyErr {
     RenderError::new_err(msg.into())

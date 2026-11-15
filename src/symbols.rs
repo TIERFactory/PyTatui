@@ -7,7 +7,7 @@
 //!   (`symbols::line::Set`) and [`ScrollbarSet`] (`symbols::scrollbar::Set`).
 //!   All are immutable value objects with one getter per field.
 //! - [`MergeStrategy`] (`symbols::merge::MergeStrategy`) with its `merge` method.
-//! - Every module-level constant documented in `MISSING_BINDINGS.md` §3.5.
+//! - Module-level constants from the upstream symbols modules.
 //!
 //! # Constant naming / collisions
 //!
@@ -24,9 +24,8 @@
 //!
 //! So the 134 documented constant *paths* collapse to 133 Python names.
 //! `symbols::marker::Marker` is intentionally **not** re-bound here: the
-//! `Marker` enum already lives in `crate::chart` (see `MISSING_BINDINGS.md`
-//! §3.5 / §4) and adding a second class with the same Python name would
-//! conflict.
+//! `Marker` enum already lives in `crate::chart`, and adding a second class
+//! with the same Python name would conflict.
 //!
 //! Note: the struct constants (`BORDER_PLAIN`, `LINE_ROUNDED`, `BAR_NINE_LEVELS`,
 //! `SCROLLBAR_VERTICAL`, …) are exposed as set *objects*, not strings; the
@@ -64,7 +63,7 @@ pub enum MergeStrategy {
 }
 
 impl MergeStrategy {
-    fn to_ratatui(&self) -> merge::MergeStrategy {
+    pub(crate) fn to_ratatui(&self) -> merge::MergeStrategy {
         match self {
             MergeStrategy::Replace => merge::MergeStrategy::Replace,
             MergeStrategy::Exact => merge::MergeStrategy::Exact,

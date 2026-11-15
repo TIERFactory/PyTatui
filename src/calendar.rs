@@ -8,10 +8,14 @@
 //! Requires the `widget-calendar` feature on ratatui.
 //! Also requires the `time` crate as a direct dependency.
 
-use pyo3::exceptions::PyValueError;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use ratatui::Frame as RFrame;
 use ratatui::layout::Rect as RRect;
+use ratatui::style::Style as RStyle;
 use ratatui::widgets::calendar::{
     CalendarEventStore as REventStore, DateStyler as RDateStyler, Monthly as RMonthly,
 };
@@ -54,6 +58,16 @@ impl CalendarDate {
     pub fn today() -> Self {
         Self {
             inner: OffsetDateTime::now_utc().date(),
+        }
+    }
+
+    /// Today's local date, falling back to UTC when the local offset is unavailable.
+    #[staticmethod]
+    pub fn today_local() -> Self {
+        Self {
+            inner: OffsetDateTime::now_local()
+                .unwrap_or_else(|_| OffsetDateTime::now_utc())
+                .date(),
         }
     }
 
@@ -130,7 +144,7 @@ fn int_to_month(m: u8) -> PyResult<TMonth> {
 
 /// A store for calendar events: maps dates to display styles.
 ///
-/// Implements the `DateStyler` trait so it can be passed to `Monthly`.
+/// A `Monthly` made with this store sees later edits on its next render.
 ///
 /// ```python
 /// from pytatui import CalendarDate, CalendarEventStore, Style, Color
@@ -142,38 +156,81 @@ fn int_to_month(m: u8) -> PyResult<TMonth> {
 #[pyclass(module = "pytatui", from_py_object)]
 #[derive(Clone, Debug, Default)]
 pub struct CalendarEventStore {
-    pub(crate) inner: REventStore,
+    inner: Arc<Mutex<REventStore>>,
+}
+
+impl CalendarEventStore {
+    fn lock(&self) -> MutexGuard<'_, REventStore> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[pymethods]
 impl CalendarEventStore {
     #[new]
     pub fn new() -> Self {
-        Self {
-            inner: REventStore::default(),
-        }
+        Self::default()
     }
 
     /// Mark a date with a style.
     pub fn add(&mut self, date: &CalendarDate, style: &Style) {
-        self.inner.add(date.inner, style.inner);
+        self.lock().add(date.inner, style.inner);
+    }
+
+    /// Remove an event, returning whether the date was present.
+    pub fn remove(&mut self, date: &CalendarDate) -> bool {
+        self.lock().0.remove(&date.inner).is_some()
+    }
+
+    /// Remove every event.
+    pub fn clear(&mut self) {
+        self.lock().0.clear();
+    }
+
+    /// List event dates and styles in date order.
+    pub fn items(&self) -> Vec<(CalendarDate, Style)> {
+        let mut items: Vec<_> = self
+            .lock()
+            .0
+            .iter()
+            .map(|(&date, &style)| (CalendarDate { inner: date }, Style { inner: style }))
+            .collect();
+        items.sort_by_key(|(date, _)| date.inner);
+        items
+    }
+
+    fn __len__(&self) -> usize {
+        self.lock().0.len()
     }
 
     /// Highlight today's date with the given style.
     pub fn add_today(&mut self, style: &Style) {
-        let today = OffsetDateTime::now_utc().date();
-        self.inner.add(today, style.inner);
+        self.add(&CalendarDate::today(), style);
+    }
+
+    /// Highlight today's local date, falling back to UTC if necessary.
+    pub fn add_today_local(&mut self, style: &Style) {
+        self.add(&CalendarDate::today_local(), style);
     }
 
     /// Return a new store with today's date styled.
     ///
-    /// Mirrors upstream `CalendarEventStore::today(style)` (local date, falling
-    /// back to UTC when the local offset is unavailable).
+    /// Uses local time when available, matching upstream; otherwise uses UTC.
     #[staticmethod]
     pub fn today(style: &Style) -> Self {
-        Self {
-            inner: REventStore::today(style.inner),
-        }
+        let mut store = Self::new();
+        store.add_today_local(style);
+        store
+    }
+
+    /// Return a new store with today's UTC date styled.
+    #[staticmethod]
+    pub fn today_utc(style: &Style) -> Self {
+        let mut store = Self::new();
+        store.add_today(style);
+        store
     }
 
     /// Return a new store with today highlighted in the given style.
@@ -189,16 +246,58 @@ impl CalendarEventStore {
     /// Convenience wrapper around the upstream `DateStyler` trait.
     pub fn get_style(&self, date: &CalendarDate) -> Style {
         Style {
-            inner: RDateStyler::get_style(&self.inner, date.inner),
+            inner: RDateStyler::get_style(&*self.lock(), date.inner),
         }
     }
 
     fn __repr__(&self) -> String {
-        format!("CalendarEventStore(<{} events>)", self.inner.0.len())
+        format!("CalendarEventStore(<{} events>)", self.__len__())
     }
 }
 
 // ─── Monthly ──────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+enum EventSource {
+    Store(CalendarEventStore),
+    Callback(Arc<Py<PyAny>>),
+}
+
+enum ActiveStyler<'a> {
+    Store(REventStore),
+    Callback {
+        callback: &'a Py<PyAny>,
+        error: &'a RefCell<Option<PyErr>>,
+    },
+}
+
+impl RDateStyler for ActiveStyler<'_> {
+    fn get_style(&self, date: TDate) -> RStyle {
+        match self {
+            Self::Store(store) => store.get_style(date),
+            Self::Callback { callback, error } => {
+                if error.borrow().is_some() {
+                    return RStyle::default();
+                }
+                let result = Python::attach(|py| {
+                    let date = Py::new(py, CalendarDate { inner: date })?;
+                    let style = callback
+                        .bind(py)
+                        .call1((date,))?
+                        .extract::<Option<Style>>()?;
+                    Ok(style.map_or_else(RStyle::default, |style| style.inner))
+                });
+                match result {
+                    Ok(style) => style,
+                    Err(err) => {
+                        *error.borrow_mut() = Some(err);
+                        RStyle::default()
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Monthly calendar widget.
 ///
@@ -222,7 +321,7 @@ impl CalendarEventStore {
 #[derive(Clone, Debug)]
 pub struct Monthly {
     display_date: CalendarDate,
-    events: CalendarEventStore,
+    events: EventSource,
     block: Option<Block>,
     default_style: Option<Style>,
     show_surrounding: Option<Style>,
@@ -232,8 +331,8 @@ pub struct Monthly {
 
 impl Monthly {
     /// Build the underlying ratatui `Monthly` widget.
-    pub(crate) fn to_ratatui(&self) -> RMonthly<'_, REventStore> {
-        let mut w = RMonthly::new(self.display_date.inner, self.events.inner.clone());
+    fn to_ratatui<DS: RDateStyler>(&self, events: DS) -> RMonthly<'_, DS> {
+        let mut w = RMonthly::new(self.display_date.inner, events);
 
         if let Some(ref s) = self.default_style {
             w = w.default_style(s.inner);
@@ -256,8 +355,19 @@ impl Monthly {
 
 impl Monthly {
     pub(crate) fn render_raw(&self, frame: &mut RFrame<'_>, area: RRect) -> PyResult<()> {
-        frame.render_widget(self.to_ratatui(), area);
-        Ok(())
+        let error = RefCell::new(None);
+        let styler = match &self.events {
+            EventSource::Store(store) => ActiveStyler::Store(store.lock().clone()),
+            EventSource::Callback(callback) => ActiveStyler::Callback {
+                callback,
+                error: &error,
+            },
+        };
+        frame.render_widget(self.to_ratatui(styler), area);
+        match error.into_inner() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -267,18 +377,35 @@ impl Monthly {
     ///
     /// Args:
     ///     display_date: Any date in the month to display.
-    ///     events:       Event store that provides per-day styles.
+    ///     events:       A live event store, callable, or object with `get_style(date)`.
+    ///                   Callbacks return a `Style` or `None` for each rendered date.
+    ///                   Store-backed calendars snapshot events once per render.
     #[new]
-    pub fn new(display_date: &CalendarDate, events: &CalendarEventStore) -> Self {
-        Self {
+    pub fn new(display_date: &CalendarDate, events: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let events = if let Ok(store) = events.extract::<CalendarEventStore>() {
+            EventSource::Store(store)
+        } else if events.is_callable() {
+            EventSource::Callback(Arc::new(events.clone().unbind()))
+        } else if events.hasattr("get_style")? {
+            let callback = events.getattr("get_style")?;
+            if !callback.is_callable() {
+                return Err(PyTypeError::new_err("get_style must be callable"));
+            }
+            EventSource::Callback(Arc::new(callback.unbind()))
+        } else {
+            return Err(PyTypeError::new_err(
+                "events must be a CalendarEventStore or a callable taking a CalendarDate",
+            ));
+        };
+        Ok(Self {
             display_date: display_date.clone(),
-            events: events.clone(),
+            events,
             block: None,
             default_style: None,
             show_surrounding: None,
             show_month_header: None,
             show_weekdays_header: None,
-        }
+        })
     }
 
     /// Wrap the calendar in a `Block`.
@@ -319,12 +446,12 @@ impl Monthly {
 
     /// Width in columns needed to render the calendar (accounts for the block).
     pub fn width(&self) -> u16 {
-        self.to_ratatui().width()
+        self.to_ratatui(REventStore::default()).width()
     }
 
     /// Height in lines needed to render the calendar (accounts for the block).
     pub fn height(&self) -> u16 {
-        self.to_ratatui().height()
+        self.to_ratatui(REventStore::default()).height()
     }
 
     fn __repr__(&self) -> String {

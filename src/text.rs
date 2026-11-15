@@ -2,7 +2,7 @@
 // so PyO3 does not try to expose them to Python.
 
 use crate::style::Style;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use ratatui::style::Style as RStyle;
 use ratatui::text::{Line as RLine, Masked as RMasked, Span as RSpan, Text as RText};
@@ -56,6 +56,20 @@ impl Span {
         Span {
             content: self.content.clone(),
             style: Some(style.clone()),
+        }
+    }
+
+    /// Construct a styled span without colliding with the `styled()` builder.
+    #[staticmethod]
+    pub fn from_styled(content: &str, style: &Style) -> Span {
+        Span::new(content.to_owned(), Some(style.clone()))
+    }
+
+    /// Return a copy with different content, preserving the style.
+    pub fn with_content(&self, content: String) -> Span {
+        Span {
+            content,
+            style: self.style.clone(),
         }
     }
 
@@ -149,6 +163,9 @@ impl Span {
     pub fn width(&self) -> usize {
         self.to_ratatui().width()
     }
+    fn __str__(&self) -> &str {
+        &self.content
+    }
     fn __repr__(&self) -> String {
         format!("Span({:?})", self.content)
     }
@@ -197,11 +214,13 @@ impl Line {
 
     #[staticmethod]
     pub fn from_string(s: &str) -> Line {
-        Line {
-            spans: vec![Span::new(s.to_string(), None)],
-            alignment: None,
-            style: None,
-        }
+        Line::raw(s)
+    }
+
+    /// Construct a styled line without colliding with the `styled()` builder.
+    #[staticmethod]
+    pub fn from_styled(content: &str, style: &Style) -> Line {
+        Line::raw(content).styled(style)
     }
 
     pub fn left_aligned(&self) -> Line {
@@ -243,6 +262,25 @@ impl Line {
         let mut l = self.clone();
         l.style = Some(style.clone());
         l
+    }
+
+    /// The line's explicitly assigned style, if any.
+    #[getter]
+    pub fn current_style(&self) -> Option<Style> {
+        self.style.clone()
+    }
+
+    /// The line's explicitly assigned alignment, if any.
+    #[getter]
+    pub fn current_alignment(&self) -> Option<String> {
+        self.alignment.clone()
+    }
+
+    /// Return a copy with the supplied spans.
+    pub fn with_spans(&self, spans: Vec<Span>) -> Line {
+        let mut line = self.clone();
+        line.spans = spans;
+        line
     }
 
     /// Set the alignment of this line.
@@ -287,30 +325,41 @@ impl Line {
         let base = base.patch(line_style);
         let mut out: Vec<StyledGrapheme> = Vec::new();
         for span in &self.spans {
-            let span_style = span.style.as_ref().map(|s| s.inner).unwrap_or_default();
             let rspan = span.to_ratatui();
-            out.extend(
-                rspan
-                    .styled_graphemes(base.patch(span_style))
-                    .map(|g| StyledGrapheme {
-                        symbol: g.symbol.to_string(),
-                        style: Style { inner: g.style },
-                    }),
-            );
+            out.extend(rspan.styled_graphemes(base).map(|g| StyledGrapheme {
+                symbol: g.symbol.to_string(),
+                style: Style { inner: g.style },
+            }));
         }
         out
     }
 
-    pub fn push_span(&mut self, span: Span) {
-        self.spans.push(span);
+    /// Append a `Span` or a string.
+    pub fn push_span(&mut self, span: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.spans.push(span_arg(span)?);
+        Ok(())
     }
 
+    /// Replace a span by index; negative indices count from the end.
+    pub fn set_span(&mut self, index: isize, span: &Bound<'_, PyAny>) -> PyResult<()> {
+        let index = checked_index(index, self.spans.len())?;
+        self.spans[index] = span_arg(span)?;
+        Ok(())
+    }
+
+    /// A snapshot of the spans; use `set_span()` to edit this line.
     #[getter]
     pub fn spans(&self) -> Vec<Span> {
         self.spans.clone()
     }
     pub fn width(&self) -> usize {
         self.spans.iter().map(|s| s.width()).sum()
+    }
+    fn __str__(&self) -> String {
+        self.spans
+            .iter()
+            .map(|span| span.content.as_str())
+            .collect()
     }
     fn __repr__(&self) -> String {
         format!("Line(spans={})", self.spans.len())
@@ -360,26 +409,34 @@ impl Text {
 
     #[staticmethod]
     pub fn from_string(s: &str) -> Text {
-        Text {
-            lines: if s.is_empty() {
-                vec![Line::from_string("")]
-            } else {
-                s.lines().map(Line::from_string).collect()
-            },
-            alignment: None,
-            style: None,
-        }
+        Text::raw(s)
     }
 
-    pub fn push_line(&mut self, line: Line) {
-        self.lines.push(line);
+    /// Construct styled text without colliding with the `styled()` builder.
+    #[staticmethod]
+    pub fn from_styled(content: &str, style: &Style) -> Text {
+        Text::raw(content).styled(style)
     }
+
+    /// Convert a masked value to text without exposing the original string.
+    #[staticmethod]
+    pub fn from_masked(value: &Masked) -> Text {
+        Text::raw(&value.value())
+    }
+
+    /// Append a `Line`, `Span`, or string as one line.
+    pub fn push_line(&mut self, line: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.lines.push(line_arg(line)?);
+        Ok(())
+    }
+    /// Append a string as one line, removing any embedded newlines.
     pub fn push_str(&mut self, s: &str) {
         self.lines.push(Line::from_string(s));
     }
 
-    /// Append `span` to the last line, creating a line when the text is empty.
-    pub fn push_span(&mut self, span: Span) {
+    /// Append a `Span` or string to the last line, creating a line if needed.
+    pub fn push_span(&mut self, span: &Bound<'_, PyAny>) -> PyResult<()> {
+        let span = span_arg(span)?;
         if let Some(last) = self.lines.last_mut() {
             last.spans.push(span);
         } else {
@@ -389,6 +446,14 @@ impl Text {
                 style: None,
             });
         }
+        Ok(())
+    }
+
+    /// Replace a line by index; negative indices count from the end.
+    pub fn set_line(&mut self, index: isize, line: &Bound<'_, PyAny>) -> PyResult<()> {
+        let index = checked_index(index, self.lines.len())?;
+        self.lines[index] = line_arg(line)?;
+        Ok(())
     }
 
     #[getter]
@@ -446,6 +511,25 @@ impl Text {
         t
     }
 
+    /// The text's explicitly assigned style, if any.
+    #[getter]
+    pub fn current_style(&self) -> Option<Style> {
+        self.style.clone()
+    }
+
+    /// The text's explicitly assigned alignment, if any.
+    #[getter]
+    pub fn current_alignment(&self) -> Option<String> {
+        self.alignment.clone()
+    }
+
+    /// Return a copy with the supplied lines.
+    pub fn with_lines(&self, lines: Vec<Line>) -> Text {
+        let mut text = self.clone();
+        text.lines = lines;
+        text
+    }
+
     /// Patch this text's style with `style`, overriding only the fields `style` sets.
     pub fn patch_style(&self, style: &Style) -> Text {
         let base = self.style.as_ref().map(|s| s.inner).unwrap_or_default();
@@ -476,9 +560,17 @@ impl Text {
         Ok(t)
     }
 
+    /// A snapshot of the lines; use `set_line()` to edit this text.
     #[getter]
     pub fn lines(&self) -> Vec<Line> {
         self.lines.clone()
+    }
+    fn __str__(&self) -> String {
+        self.lines
+            .iter()
+            .map(Line::__str__)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
     fn __repr__(&self) -> String {
         format!("Text(lines={})", self.lines.len())
@@ -575,6 +667,11 @@ impl Masked {
         self.inner.value().into_owned()
     }
 
+    /// Convert to renderable text containing only the masked value.
+    pub fn to_text(&self) -> Text {
+        Text::raw(&self.value())
+    }
+
     fn __str__(&self) -> String {
         self.value()
     }
@@ -585,6 +682,46 @@ impl Masked {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+fn span_arg(value: &Bound<'_, PyAny>) -> PyResult<Span> {
+    if let Ok(span) = value.extract::<PyRef<'_, Span>>() {
+        return Ok((*span).clone());
+    }
+    if let Ok(text) = value.extract::<String>() {
+        return Ok(Span::new(text, None));
+    }
+    Err(PyTypeError::new_err("expected a Span or str"))
+}
+
+fn line_arg(value: &Bound<'_, PyAny>) -> PyResult<Line> {
+    if let Ok(line) = value.extract::<PyRef<'_, Line>>() {
+        return Ok((*line).clone());
+    }
+    if let Ok(span) = value.extract::<PyRef<'_, Span>>() {
+        return Ok(Line {
+            spans: vec![(*span).clone()],
+            alignment: None,
+            style: None,
+        });
+    }
+    if let Ok(text) = value.extract::<String>() {
+        return Ok(Line::from_string(&text));
+    }
+    Err(PyTypeError::new_err("expected a Line, Span, or str"))
+}
+
+fn checked_index(index: isize, len: usize) -> PyResult<usize> {
+    let index = if index < 0 {
+        index.saturating_add(len as isize)
+    } else {
+        index
+    };
+    if index < 0 || index as usize >= len {
+        Err(PyIndexError::new_err("index out of range"))
+    } else {
+        Ok(index as usize)
+    }
+}
 
 /// Normalise an alignment argument to `"left"`, `"center"` or `"right"`.
 ///

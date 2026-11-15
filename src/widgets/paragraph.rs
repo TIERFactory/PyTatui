@@ -38,7 +38,7 @@ pub struct Paragraph {
     trim: bool,
     scroll_x: u16,
     scroll_y: u16,
-    alignment: String,
+    alignment: Option<String>,
 }
 
 impl Paragraph {
@@ -54,11 +54,13 @@ impl Paragraph {
             para = para.wrap(RWrap { trim: self.trim });
         }
         para = para.scroll((self.scroll_y, self.scroll_x));
-        para = para.alignment(match self.alignment.as_str() {
-            "center" => RAlignment::Center,
-            "right" => RAlignment::Right,
-            _ => RAlignment::Left,
-        });
+        if let Some(alignment) = &self.alignment {
+            para = para.alignment(match alignment.as_str() {
+                "center" => RAlignment::Center,
+                "right" => RAlignment::Right,
+                _ => RAlignment::Left,
+            });
+        }
         para
     }
 
@@ -209,7 +211,7 @@ impl Paragraph {
             trim: true,
             scroll_x: 0,
             scroll_y: 0,
-            alignment: "left".into(),
+            alignment: None,
         }
     }
 
@@ -252,7 +254,7 @@ impl Paragraph {
     }
     pub fn alignment(&self, alignment: &str) -> Paragraph {
         let mut p = self.clone();
-        p.alignment = alignment.to_string();
+        p.alignment = Some(alignment.to_string());
         p
     }
     pub fn left_aligned(&self) -> Paragraph {

@@ -86,8 +86,8 @@ counts, diffs, or viewport state must persist across draws.
 
 * Windows x86-64: the locked Rust suite passed 45 tests. Installed release
   wheels passed 400 Python tests on each of Python 3.10, 3.12, and 3.14,
-  including Windows ConPTY tests; 33 POSIX-only tests were skipped per run.
-* Linux x86-64 under WSL, Python 3.12: the installed release wheel passed 422
+  including Windows ConPTY tests; 34 POSIX-only tests were skipped per run.
+* Linux x86-64 under WSL, Python 3.12: the installed release wheel passed 423
   tests, including POSIX PTY tests; 11 Windows-only tests were skipped.
 * `cargo fmt --all -- --check`, locked Clippy with warnings denied, a locked
   all-targets Rust 1.88 check, full-repository Ruff, strict mypy, allowlisted
@@ -95,7 +95,8 @@ counts, diffs, or viewport state must persist across draws.
   distribution passed a Windows headless, Unicode, callback-GC, and import smoke.
   `ruff format --check .` still reports 15 files in the Windows checkout,
   including pre-existing formatting differences and mixed line endings.
-* The new hosted workflow has not yet run. macOS, Windows ARM64, Linux ARM64,
-  musl wheels, other terminals, and all possible Unicode/widget combinations
-  remain unverified locally. These results are not a security audit or proof of
-  every upstream API.
+* The first hosted workflow built all eight wheel targets. Linux and Windows
+  checks, including ARM64 and musl smoke tests, passed; macOS Python checks
+  failed and must pass before release. Other terminals and all possible
+  Unicode/widget combinations remain unverified. These results are not a
+  security audit or proof of every upstream API.

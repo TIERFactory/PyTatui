@@ -1,4 +1,4 @@
-![PyTatui banner](https://raw.githubusercontent.com/TIERFactory/PyTatui/main/assets/banner.svg)
+![PyTatui banner](assets/banner.png)
 
 # PyTatui
 

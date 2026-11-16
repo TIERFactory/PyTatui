@@ -356,17 +356,111 @@ def test_pty_harness_reports_a_child_failure():
 
 
 @pytest.mark.skipif(os.name != "posix", reason="needs a pty")
-def test_terminal_still_restores_raw_mode_it_enables():
-    output = run_in_pty("""
+def test_pty_termios_reprocesses_pending_input_without_hiding_mode_changes():
+    output = run_in_pty(
+        """
+        import os
+        import select
+        import sys
         import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
+        rt.enable_raw_mode()
+        assert rt.is_raw_mode_enabled()
+        assert not termios.tcgetattr(0)[3] & termios.ICANON
+        rt.disable_raw_mode()
+        assert not rt.is_raw_mode_enabled()
+        if sys.platform.startswith("linux"):
+            # Linux doesn't set or reprocess PENDIN on this transition.
+            pending = termios.tcgetattr(0)
+            pending[3] |= termios.PENDIN
+            termios.tcsetattr(0, termios.TCSANOW, pending)
+            system_select = select.select
+            def simulate_darwin_select(*args):
+                assert args == ([0], [], [], 0)
+                ready = system_select(*args)
+                pending = termios.tcgetattr(0)
+                pending[3] &= ~termios.PENDIN
+                termios.tcsetattr(0, termios.TCSANOW, pending)
+                return ready
+            select.select = simulate_darwin_select
+
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+            pending = termios.tcgetattr(0)
+            expected = before[:]
+            expected[3] |= termios.PENDIN
+            assert pending == expected and pending != before, (before, pending)
+        restored = pty_termios()
+        assert restored == before, (before, restored)
+        if sys.platform.startswith("linux"):
+            select.select = system_select
+
+        def expect_mismatch():
+            try:
+                assert_pty_termios(before)
+            except AssertionError as exc:
+                assert "expected" in str(exc) and "got" in str(exc)
+            else:
+                raise AssertionError("changed terminal settings were accepted")
+
+        for index, flag in (
+            (0, termios.ICRNL), (1, termios.OPOST), (2, termios.CLOCAL),
+            (3, termios.ECHO), (3, termios.ICANON),
+        ):
+            changed = termios.tcgetattr(0)
+            changed[index] ^= flag
+            termios.tcsetattr(0, termios.TCSANOW, changed)
+            observed = pty_termios()
+            assert observed[index] & flag == changed[index] & flag, (changed, observed)
+            expect_mismatch()
+            termios.tcsetattr(0, termios.TCSANOW, before)
+            assert_pty_termios(before)
+
+        changed = termios.tcgetattr(0)
+        speed = termios.B19200 if before[5] != termios.B19200 else termios.B9600
+        changed[4] = changed[5] = speed
+        termios.tcsetattr(0, termios.TCSANOW, changed)
+        observed = pty_termios()
+        assert observed[4:6] == [speed, speed]
+        expect_mismatch()
+        termios.tcsetattr(0, termios.TCSANOW, before)
+        assert_pty_termios(before)
+
+        changed = termios.tcgetattr(0)
+        changed[6][termios.VERASE] = b"x" if before[6][termios.VERASE] != b"x" else b"y"
+        termios.tcsetattr(0, termios.TCSANOW, changed)
+        observed = pty_termios()
+        assert observed[6][termios.VERASE] == changed[6][termios.VERASE]
+        expect_mismatch()
+        termios.tcsetattr(0, termios.TCSANOW, before)
+        assert_pty_termios(before)
+
+        print("PTY-INPUT-READY", flush=True)
+        assert select.select([0], [], [], 5)[0] == [0]
+        assert_pty_termios(before)
+        assert os.read(0, 1) == b"\\n"
+        print("PTY-TERMIOS-OK", flush=True)
+        """,
+        timeout=7,
+        send_on=b"PTY-INPUT-READY",
+    )
+    assert b"PTY-TERMIOS-OK" in output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_terminal_still_restores_raw_mode_it_enables():
+    output = run_in_pty("""
+        import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
+
+        before = pty_termios()
         assert not rt.is_raw_mode_enabled()
         with rt.Terminal():
             assert rt.is_raw_mode_enabled()
         assert not rt.is_raw_mode_enabled()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("OWNED-RAW-RESTORED", flush=True)
     """)
     assert b"OWNED-RAW-RESTORED" in output
@@ -376,15 +470,15 @@ def test_terminal_still_restores_raw_mode_it_enables():
 def test_caller_owned_raw_mode_survives_terminal_contexts():
     output = run_in_pty("""
         import asyncio
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         rt.enable_raw_mode()
-        raw = termios.tcgetattr(0)
+        raw = pty_termios()
         def assert_caller_raw():
             assert rt.is_raw_mode_enabled()
-            assert termios.tcgetattr(0) == raw
+            assert_pty_termios(raw)
 
         try:
             with rt.Terminal():
@@ -413,7 +507,7 @@ def test_caller_owned_raw_mode_survives_terminal_contexts():
         finally:
             rt.disable_raw_mode()
         assert not rt.is_raw_mode_enabled()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("CALLER-RAW-PRESERVED", flush=True)
     """)
     assert b"CALLER-RAW-PRESERVED" in output
@@ -423,12 +517,12 @@ def test_caller_owned_raw_mode_survives_terminal_contexts():
 def test_failed_terminal_setup_preserves_caller_owned_raw_mode():
     output = run_in_pty("""
         import os
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         rt.enable_raw_mode()
-        raw = termios.tcgetattr(0)
+        raw = pty_termios()
         terminal = rt.Terminal()
         saved = os.dup(1)
         try:
@@ -447,10 +541,10 @@ def test_failed_terminal_setup_preserves_caller_owned_raw_mode():
                 os.close(saved)
             terminal.restore()
             assert rt.is_raw_mode_enabled()
-            assert termios.tcgetattr(0) == raw
+            assert_pty_termios(raw)
         finally:
             rt.disable_raw_mode()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("CALLER-RAW-AFTER-ROLLBACK", flush=True)
     """)
     assert b"CALLER-RAW-AFTER-ROLLBACK" in output
@@ -462,16 +556,16 @@ def test_prompt_submit_restores_raw_mode_it_enables(prompt_name):
     output = run_in_pty(
         f"""
         import signal
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.alarm(5)
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         assert not rt.is_raw_mode_enabled()
         assert getattr(rt, {prompt_name!r})("PROMPT-READY") == ""
         assert not rt.is_raw_mode_enabled()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         signal.alarm(0)
         print("PROMPT-OWNED-RAW-RESTORED", flush=True)
         """,
@@ -488,21 +582,21 @@ def test_prompt_submit_preserves_caller_owned_raw_mode(prompt_name):
     output = run_in_pty(
         f"""
         import signal
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.alarm(5)
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         rt.enable_raw_mode()
-        raw = termios.tcgetattr(0)
+        raw = pty_termios()
         try:
             assert getattr(rt, {prompt_name!r})("PROMPT-READY") == ""
             assert rt.is_raw_mode_enabled()
-            assert termios.tcgetattr(0) == raw
+            assert_pty_termios(raw)
         finally:
             rt.disable_raw_mode()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         signal.alarm(0)
         print("PROMPT-CALLER-RAW-PRESERVED", flush=True)
         """,
@@ -521,15 +615,15 @@ def test_prompt_start_failure_restores_only_owned_raw_mode(prompt_name, caller_r
         f"""
         import os
         import signal
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.alarm(5)
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         if {caller_raw!r}:
             rt.enable_raw_mode()
-        raw = termios.tcgetattr(0)
+        raw = pty_termios()
         saved = os.dup(1)
         try:
             reader, writer = os.pipe()
@@ -547,11 +641,11 @@ def test_prompt_start_failure_restores_only_owned_raw_mode(prompt_name, caller_r
                 os.close(saved)
             assert "rollback" in message.lower()
             assert rt.is_raw_mode_enabled() == {caller_raw!r}
-            assert termios.tcgetattr(0) == raw
+            assert_pty_termios(raw)
         finally:
             if {caller_raw!r}:
                 rt.disable_raw_mode()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         signal.alarm(0)
         print("PROMPT-START-RAW-OK", flush=True)
         """,
@@ -564,10 +658,10 @@ def test_prompt_start_failure_restores_only_owned_raw_mode(prompt_name, caller_r
 def test_real_terminal_modes_compose_with_terminal_init_and_async_terminal():
     output = run_in_pty("""
         import asyncio
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         flags = rt.KeyboardEnhancementFlags.disambiguate_escape_codes()
         def modes():
             return rt.managed_input_modes(
@@ -587,7 +681,7 @@ def test_real_terminal_modes_compose_with_terminal_init_and_async_terminal():
                 with modes():
                     print("ASYNC-BODY", flush=True)
         asyncio.run(main())
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("LIFECYCLES-DONE", flush=True)
     """)
     assert b"LIFECYCLES-DONE" in output
@@ -620,10 +714,10 @@ def test_real_terminal_modes_compose_with_terminal_init_and_async_terminal():
 def test_native_terminal_preserves_body_exception_and_can_retry_cleanup():
     output = run_in_pty("""
         import os
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         terminal = rt.Terminal()
         saved = None
         try:
@@ -641,7 +735,7 @@ def test_native_terminal_preserves_body_exception_and_can_retry_cleanup():
                 os.dup2(saved, 1)
                 os.close(saved)
         terminal.restore()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("PRIMARY-AND-RETRY-OK", flush=True)
     """)
     assert b"PRIMARY-AND-RETRY-OK" in output
@@ -654,10 +748,10 @@ def test_native_terminal_preserves_body_exception_and_can_retry_cleanup():
 def test_native_terminal_raises_all_cleanup_failures_after_normal_exit():
     output = run_in_pty("""
         import os
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         terminal = rt.Terminal()
         saved = os.dup(1)
         try:
@@ -676,7 +770,7 @@ def test_native_terminal_raises_all_cleanup_failures_after_normal_exit():
             os.dup2(saved, 1)
             os.close(saved)
         terminal.restore()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("CONTEXT-RAISED-CLEANUP-ERROR", flush=True)
     """)
     assert b"CONTEXT-RAISED-CLEANUP-ERROR" in output
@@ -686,10 +780,10 @@ def test_native_terminal_raises_all_cleanup_failures_after_normal_exit():
 def test_native_terminal_setup_rollback_reports_failure_and_can_be_retried():
     output = run_in_pty("""
         import os
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         terminal = rt.Terminal()
         saved = os.dup(1)
         reader, writer = os.pipe()
@@ -707,7 +801,7 @@ def test_native_terminal_setup_rollback_reports_failure_and_can_be_retried():
             os.close(saved)
         assert "rollback" in message.lower()
         terminal.restore()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("ROLLBACK-RETRY-OK", flush=True)
     """)
     assert b"ROLLBACK-RETRY-OK" in output
@@ -718,10 +812,10 @@ def test_native_terminal_setup_rollback_reports_failure_and_can_be_retried():
 def test_init_reports_setup_rollback_failure_and_restores_raw_mode():
     output = run_in_pty("""
         import os
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         saved = os.dup(1)
         reader, writer = os.pipe()
         os.close(reader)
@@ -737,7 +831,7 @@ def test_init_reports_setup_rollback_failure_and_restores_raw_mode():
             os.dup2(saved, 1)
             os.close(saved)
         assert "rollback" in message.lower()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         rt.try_restore()
         print("INIT-ROLLBACK-OK", flush=True)
     """)
@@ -747,16 +841,16 @@ def test_init_reports_setup_rollback_failure_and_restores_raw_mode():
 @pytest.mark.skipif(os.name != "posix", reason="needs a pty")
 def test_module_restore_and_try_restore_release_raw_mode():
     output = run_in_pty("""
-        import termios
         import pytatui as rt
+        from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
 
-        before = termios.tcgetattr(0)
+        before = pty_termios()
         rt.enable_raw_mode()
         rt.restore()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         rt.enable_raw_mode()
         rt.try_restore()
-        assert termios.tcgetattr(0) == before
+        assert_pty_termios(before)
         print("MODULE-RESTORE-OK", flush=True)
     """)
     assert b"MODULE-RESTORE-OK" in output

@@ -45,6 +45,20 @@ ASYNC_APP = """
 posix_only = pytest.mark.skipif(os.name != "posix", reason="needs a pty")
 
 
+def pty_termios():
+    import select
+    import termios
+
+    # macOS sets PENDIN on raw-to-canonical transitions until input is checked.
+    select.select([0], [], [], 0)
+    return termios.tcgetattr(0)
+
+
+def assert_pty_termios(expected):
+    actual = pty_termios()
+    assert actual == expected, f"termios changed: expected {expected!r}, got {actual!r}"
+
+
 def run_in_pty(
     source: str,
     rows: int = 24,
@@ -242,9 +256,9 @@ class TestDrawingInline:
     def test_prompt_start_failure_restores_raw_mode(self) -> None:
         output = run_in_pty("""
             import os
-            import termios
             import pytatui as rt
-            original = termios.tcgetattr(0)
+            from tests.python.test_inline_viewport import assert_pty_termios, pty_termios
+            original = pty_termios()
             stdout = os.dup(1)
             os.close(1)
             failed = False
@@ -256,7 +270,7 @@ class TestDrawingInline:
                 os.dup2(stdout, 1)
                 os.close(stdout)
             assert failed
-            assert termios.tcgetattr(0) == original
+            assert_pty_termios(original)
             print("MODE-RESTORED", flush=True)
         """)
         assert b"MODE-RESTORED" in output

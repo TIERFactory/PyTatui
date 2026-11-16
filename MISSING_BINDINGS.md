@@ -95,8 +95,7 @@ counts, diffs, or viewport state must persist across draws.
   distribution passed a Windows headless, Unicode, callback-GC, and import smoke.
   `ruff format --check .` still reports 15 files in the Windows checkout,
   including pre-existing formatting differences and mixed line endings.
-* The first hosted workflow built all eight wheel targets. Linux and Windows
-  checks, including ARM64 and musl smoke tests, passed; macOS Python checks
-  failed and must pass before release. Other terminals and all possible
-  Unicode/widget combinations remain unverified. These results are not a
-  security audit or proof of every upstream API.
+* Hosted CI passed on Linux, macOS, and Windows, including ARM64 and musl
+  smoke tests, and built all eight wheel targets. Other terminals and all
+  possible Unicode/widget combinations remain unverified. These results are
+  not a security audit or proof of every upstream API.

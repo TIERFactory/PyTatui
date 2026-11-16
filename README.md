@@ -127,9 +127,10 @@ python examples/hello_world.py
 
 ## Documentation
 
-- **[Usage guide and API reference](Docs.md)** — concepts, recipes, pitfalls,
-  and the complete Python-facing reference. Start here when writing code
-  against PyTatui, including as an AI agent.
+- **[Compact API reference](documentation/README.md)** — signatures, defaults,
+  behavior, and limitations for AI agents and other API users.
+- **[Usage guide and recipes](Docs.md)** — concepts, runnable examples, and
+  pitfalls. Its older API index is a historical snapshot.
 - **[Binding status and limitations](MISSING_BINDINGS.md)** — supported
   features, adaptations, and remaining upstream differences.
 - **[Contributing guide](CONTRIBUTING.md)** — setup, checks, and project

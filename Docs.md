@@ -1,5 +1,8 @@
 # PyTatui — the AI agent's complete usage guide
 
+> **API reference:** Use [documentation/README.md](documentation/README.md)
+> for the compact, current reference. This guide's API index is an older snapshot.
+
 > **What this file is.** A reference for AI coding agents and humans writing PyTatui code. It covers the mental model, examples, pitfalls, and an API index for the [ratatui](https://ratatui.rs) 0.30.2 bindings using **crossterm**.
 >
 > **Canonical companion files:** `python/pytatui/_pytatui.pyi` (type declarations), `examples/agent_*.py` (tested examples), `MISSING_BINDINGS.md` (coverage and limitations).
@@ -750,7 +753,7 @@ unsupported; PyTatui uses Crossterm.
 
 `import pytatui` re-exports the package API; `pytatui.__version__ == "1.0.0"`.
 This index is a snapshot and may omit additions or contain outdated signatures;
-use `python/pytatui/_pytatui.pyi` for current declarations.
+use the [compact API reference](documentation/README.md) for current declarations.
 
 ### Module-level functions
 
@@ -1800,12 +1803,12 @@ Also re-exported by the package (Python-side helpers in `pytatui.app`):
 - `merge_borders(self, strategy: MergeStrategy) -> Block` — Set the border merging strategy used when borders overlap.
 - `shadow(self, shadow: Shadow) -> Block` — Render a soft shadow behind the block (see [`Shadow`]).
 - `style(self, style: Style) -> Block` — Set the block background / text style.
-- `title(self, title: str) -> Block` — Set the top title.  Returns `self` for chaining.
+- `title(self, title: str | Span | Line | Text) -> Block` — Add a title and return a new block.
 - `title_alignment(self, alignment: str) -> Block` — Set the horizontal alignment of the title ("left", "center", "right").
-- `title_bottom(self, title: str) -> Block` — Set a title at the bottom of the block.
+- `title_bottom(self, title: str | Span | Line | Text) -> Block` — Add a title at the bottom of the block.
 - `title_position(self, position: TitlePosition) -> Block` — Set the default position for titles added with [`title`](Block.title):
 - `title_style(self, style: Style) -> Block` — Style applied to the title text.
-- `title_top(self, title: str) -> Block` — Add a title explicitly rendered on the top border.
+- `title_top(self, title: str | Span | Line | Text) -> Block` — Add a title explicitly rendered on the top border.
 - `vertical_space(self) -> tuple[int, int]` — Space taken up on the top and bottom by borders, titles and padding,
 - `with_padding(self, padding: Padding) -> Block` — Object-based companion to [`padding`](Block.padding): set the inner
 
